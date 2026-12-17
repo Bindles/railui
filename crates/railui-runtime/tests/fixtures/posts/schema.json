@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "resources": [
+    {
+      "name": "Post",
+      "table": "posts",
+      "fields": [
+        {
+          "name": "title",
+          "type": "text",
+          "required": true,
+          "unique": false,
+          "searchable": true,
+          "in_list": true
+        },
+        {
+          "name": "body",
+          "type": "long_text",
+          "required": false,
+          "unique": false,
+          "searchable": true,
+          "in_list": false
+        },
+        {
+          "name": "published",
+          "type": "boolean",
+          "required": false,
+          "unique": false,
+          "searchable": false,
+          "in_list": true,
+          "default": false
+        }
+      ]
+    }
+  ]
+}

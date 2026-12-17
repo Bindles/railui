@@ -1,0 +1,13 @@
+[package]
+name = "railui-runtime"
+version = "1.0.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Native desktop runtime for railui projects"
+
+[dependencies]
+railui-core = { path = "../railui-core" }
+railui-data = { path = "../railui-data" }
+railui-ui = { path = "../railui-ui" }
+serde_json = "1"
+anyhow = "1"

@@ -1,0 +1,6 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "examples/shop"]
+
+[workspace.metadata.railui]
+version = "1.0.0"

@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "id": "posts.list",
+  "kind": "list",
+  "resource": "Post",
+  "title": "Posts",
+  "grid": { "cols": 24, "row_height": 32 },
+  "nodes": [
+    { "id": "search-1", "kind": "search", "rect": { "x": 1, "y": 0, "w": 8, "h": 2 }, "placeholder": "Search posts" },
+    { "id": "new-1", "kind": "button", "rect": { "x": 17, "y": 0, "w": 6, "h": 2 }, "label": "New Post", "action": "new_record" },
+    { "id": "table-1", "kind": "table", "rect": { "x": 1, "y": 3, "w": 22, "h": 14 } }
+  ]
+}

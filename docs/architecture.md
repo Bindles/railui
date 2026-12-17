@@ -1,0 +1,172 @@
+# Architecture
+
+railui has seven crates, one generated app example, and one optional standalone
+builder binary. The framework is split so data, schema, layout, and UI can be
+tested without opening a window where possible.
+
+## Crates
+
+```text
+railui-cli ──> railui-codegen ──> railui-core
+    └──> railui-data ──> railui-core
+
+railui-runtime ──> railui-core, railui-data, railui-ui
+railui-studio  ──> railui-core, railui-ui
+railui-ui      ──> GPUI 0.3.0, gpui-component 1.0.0, railui-core
+
+The CLI launches the generated app and Studio as child processes.
+```
+
+| Crate | Responsibility |
+|---|---|
+| `railui-core` | Schema and screen document types, JSON parsing, validation, grid geometry, file loaders, atomic writes. No GPUI and no SQLite. |
+| `railui-data` | One SQLite connection, migrations, validation, CRUD, unique checks, FTS5 search, sorting, paging, benchmark. |
+| `railui-codegen` | Project scaffold, field-spec parser, default screens, migration SQL, generated Rust models. |
+| `railui-ui` | Pins GPUI and gpui-component. Theme, grid-to-pixel math, buttons, banners, text input helpers, static preview renderer. No SQL. |
+| `railui-runtime` | Loads a project, applies migrations, opens the GPUI window, renders interactive screens, runs actions, watches screen files. |
+| `railui-studio` | Separate builder binary. Pure `StudioState` for editing and history, plus a GPUI window for palette, canvas, inspector, and save. |
+| `railui-cli` | The `railui` command. Coordinates codegen, data, and child processes. |
+
+Only `railui-ui` lists GPUI crates directly. `railui-runtime` and
+`railui-studio` import them through `railui_ui::gpui` and
+`railui_ui::gpui_component`. This keeps a future GPUI upgrade in one crate.
+
+GPUI is pinned at `=0.3.0`, `gpui_platform` at `=0.3.0`, and
+`gpui-component` at `=1.0.0`. SQLite comes from `rusqlite 0.44.0` with bundled
+SQLite and FTS5.
+
+## Project layout
+
+A project created by `railui new` looks like this:
+
+```text
+myapp/
+  .gitignore
+  Cargo.toml              # path dependency on crates/railui-runtime
+  README.md
+  schema.json             # resources and fields
+  migrations/
+    0001_create_posts.sql # added by generate resource
+  screens/
+    posts.list.json       # freeform screen files
+    posts.new.json
+    posts.edit.json
+  src/
+    main.rs               # build ActionRegistry, call run_project
+    actions.rs            # custom Rust actions
+    generated/
+      mod.rs
+      models.rs           # generated typed structs
+  railui.db               # created at runtime, ignored by git
+  .railui/studio.json     # last Studio screen, ignored by git
+```
+
+The CLI embeds its framework path when `railui new` runs. The generated
+`Cargo.toml` uses `railui-runtime = { path = "<framework-root>/crates/railui-runtime" }`.
+This is why the 1.0 workflow keeps the framework checkout available.
+
+## Resource pipeline
+
+1. `railui generate resource Post ...` parses field specs into `railui_core::Field`
+   values and validates a candidate `Schema`.
+2. `railui-codegen` writes the next migration SQL, missing default screens,
+   `schema.json`, and generated models.
+3. On startup, `railui-runtime` loads and validates `schema.json` and every
+   screen before opening a window. It applies pending migrations from
+   `migrations/`.
+4. Screens are looked up by convention: `<table>.list`, `<table>.new`, and
+   `<table>.edit`. Clicking a row opens `.edit`; the new-record button opens
+   `.new`; a successful save returns to `.list`.
+
+The dynamic runtime reads rows as JSON maps from `railui-data`. Generated Rust
+structs (`Post`, and so on) are for custom actions and compile-time checks.
+They are not required by the runtime to draw CRUD screens.
+
+## Data layer
+
+- One `<project>/railui.db` SQLite file, opened with WAL mode (file databases),
+  a busy timeout, and synchronous NORMAL.
+- `migrations/*.sql` run in ascending file-name order. Each file runs in one
+  transaction together with a row in `railui_migrations` containing the file
+  name and SHA-256 checksum. A changed applied migration is an error.
+- Field values are validated in `railui-data`: required, type, datetime
+  format, defaults, read-only system fields, and unique values. Every value is
+  bound as a SQL parameter. Identifiers are checked against the schema and
+  quoted; user text never becomes an identifier.
+- Search uses FTS5 external-content tables with insert, update, and delete
+  triggers. Searchable text fields are indexed. Query input is split into
+  alphanumeric terms and each term becomes a quoted prefix token joined with
+  AND, so operators in user input do not act as FTS syntax.
+- Paging is offset/limit with a limit clamped to 1–500. The runtime requests
+  pages of 200 rows and renders visible rows through GPUI's `uniform_list`.
+  Default sort is `id DESC`. With an active search and no explicit sort, FTS
+  rank is used, then `id DESC`. Explicit sorts add `id` as a tiebreaker.
+- Timestamps are generated by SQLite `strftime` in UTC with millisecond
+  precision. Datetime field input is parsed as RFC 3339 and normalized to UTC.
+
+## UI and screen rendering
+
+- `railui-ui` holds the dark theme, grid math, raw GPUI buttons and banners,
+  input helpers built on `gpui-component`, and a static preview renderer.
+- GPUI Component supplies `Input` and `Textarea` state and controls, along with
+  the `Root` wrapper required around the window view. Buttons, table rows,
+  sidebar, banners, and canvas painting are raw GPUI elements.
+- The 24-column grid maps columns to page width; rows are 32 pixels. Nodes are
+  absolutely positioned inside a relative page. Minimum sizes and clamping are
+  enforced by `railui-core` and Studio.
+- Runtime and Studio do not share one generic interactive renderer. GPUI event
+  handlers belong to a concrete view type, so the runtime owns interactive
+  nodes, while Studio uses the static preview renderer plus its own selection
+  and drag overlay. Both use the same theme, grid math, and node bounds.
+- List screens use a virtualized table, a search input, sortable headers, and
+  a paged row cache. Form screens build one input state per field when the
+  screen opens; boolean fields use a clickable checkbox row. Saving converts
+  form text to JSON values, then calls the repository.
+- Errors, validation messages, and notices appear in a banner above content.
+  A missing custom action shows `Unknown action: <name>` without panicking.
+
+## Hot reload
+
+The runtime's `ScreenWatcher` fingerprints files in `screens/` by modification
+time and length. A GPUI task polls it about every 100 ms.
+
+- A valid change reloads all screens and swaps them in memory. The target is
+  to repaint within 200 ms of the write.
+- Invalid JSON or validation errors keep the last good screens and show a
+  banner with the file name and messages.
+- If the active screen disappears, the runtime returns to the first
+  resource's list screen, or an empty welcome page.
+- `schema.json` changes are ignored until restart.
+- Setting `RAILUI_NO_WATCH=1` disables screen polling. `RAILUI_START_SCREEN`
+  selects a start screen id. `RAILUI_TRACE=1` prints a first-render timing
+  line to standard error.
+
+## Studio
+
+`railui-studio` keeps its logic in a pure `StudioState` type with no GPUI
+imports. The GPUI layer maps pointer events, toolbar and inspector buttons,
+and inspector text fields to state calls, then paints the result.
+
+- Selection, grid snapping, clamping, minimum sizes, move and resize drags,
+  add/delete/duplicate, and property updates live in the state layer.
+- Undo/redo stores screen snapshots plus selection (limit 64). Consecutive
+  text edits to the same property coalesce into one undo step.
+- Saving validates the screen first, writes pretty JSON to a sibling temp file,
+  and renames it over the target. Invalid screens and detected conflicts do not
+  touch disk.
+- Studio polls the open file for external changes. Clean screens reload;
+  dirty screens enter a conflict state where the user can Overwrite or
+  Discard.
+- Last-screen preference is stored in `.railui/studio.json`. Studio does not
+  edit schemas or create, rename, or delete screen files.
+
+## Process and build flow
+
+`railui dev` runs `railui generate` and then `cargo run` in the project folder.
+`railui build` runs `cargo build`, optionally with `--release`. Runtime errors
+before window creation go to standard error and exit with code 1. The CLI
+reports validation and user errors with exit code 1, usage errors with 2, and
+I/O or launch failures with 3.
+
+There is no server, account system, network sync, or background worker in 1.0.
+Everything runs in one desktop process per project on one machine.

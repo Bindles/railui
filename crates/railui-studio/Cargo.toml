@@ -1,0 +1,16 @@
+[package]
+name = "railui-studio"
+version = "1.0.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Freeform drag-and-drop screen builder for railui"
+
+[dependencies]
+railui-core = { path = "../railui-core" }
+railui-ui = { path = "../railui-ui" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

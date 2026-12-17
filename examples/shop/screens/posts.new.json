@@ -1,0 +1,81 @@
+{
+  "version": 1,
+  "id": "posts.new",
+  "kind": "new",
+  "resource": "Post",
+  "title": "New Post",
+  "grid": {
+    "cols": 24,
+    "row_height": 32
+  },
+  "nodes": [
+    {
+      "id": "heading-1",
+      "rect": {
+        "x": 1,
+        "y": 0,
+        "w": 14,
+        "h": 2
+      },
+      "kind": "heading",
+      "text": "New Post"
+    },
+    {
+      "id": "field-1",
+      "rect": {
+        "x": 1,
+        "y": 2,
+        "w": 14,
+        "h": 2
+      },
+      "kind": "field",
+      "field": "title"
+    },
+    {
+      "id": "field-2",
+      "rect": {
+        "x": 1,
+        "y": 4,
+        "w": 14,
+        "h": 3
+      },
+      "kind": "field",
+      "field": "body"
+    },
+    {
+      "id": "field-3",
+      "rect": {
+        "x": 1,
+        "y": 7,
+        "w": 14,
+        "h": 2
+      },
+      "kind": "field",
+      "field": "published"
+    },
+    {
+      "id": "save-1",
+      "rect": {
+        "x": 1,
+        "y": 10,
+        "w": 4,
+        "h": 2
+      },
+      "kind": "button",
+      "label": "Save",
+      "action": "save_record"
+    },
+    {
+      "id": "back-1",
+      "rect": {
+        "x": 6,
+        "y": 10,
+        "w": 4,
+        "h": 2
+      },
+      "kind": "button",
+      "label": "Back",
+      "action": "back"
+    }
+  ]
+}

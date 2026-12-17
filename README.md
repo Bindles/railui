@@ -1,0 +1,130 @@
+# railui
+
+railui is a Rails-like native desktop framework for internal CRUD apps. Write a
+resource once. railui gives you a local SQLite table, validation, CRUD queries,
+and working list, new, and edit screens. Screens are freeform layout files on a
+24-column grid. Actions and custom logic are Rust.
+
+Version 1.0 targets Linux, one user per app, and a local SQLite database. It
+draws with GPUI 0.3.0 on the GPU. It does not use a browser or webview.
+
+> railui is an early 1.0 release. Read [Limitations](docs/limitations.md)
+> before you use it for production data.
+
+## Quick start
+
+Run these commands from the railui checkout. The project goes in `/tmp` so it
+stays outside the framework's Cargo workspace.
+
+```bash
+cargo build -p railui-cli
+export PATH="$PWD/target/debug:$PATH"
+
+# Create a new project outside the framework checkout.
+railui new /tmp/railui-shop --framework-path "$PWD"
+
+cd /tmp/railui-shop
+railui generate resource Post title:text:required:searchable \
+  body:long_text:searchable published:boolean:default=false
+railui dev
+```
+
+The first `railui dev` builds the generated app and opens a native window. The
+first screen is an empty Posts list with search, a New Post button, and a
+table. Click New Post to create a row. Click a row to edit it.
+
+Open a second terminal in `/tmp/railui-shop` (with the same `PATH` change) to
+edit the screens:
+
+```bash
+railui studio --screen posts.list
+```
+
+Save a screen in Studio. The running app reloads valid screen files without a
+restart. Changes to `schema.json` need a restart.
+
+Build the app binary with:
+
+```bash
+railui build --release
+```
+
+The binary is at `target/release/railui-shop`. It reads the project files from
+the project folder, so keep that folder with the app. See
+[Limitations](docs/limitations.md).
+
+The full walkthrough is in [docs/quickstart.md](docs/quickstart.md).
+
+## What you get
+
+- **One schema file.** Define resources and fields in `schema.json`. railui
+  adds the table, system fields, validation, CRUD queries, and typed Rust
+  models.
+- **Local SQLite.** Each project uses `railui.db` in the project folder.
+  Migrations run on startup. Search uses SQLite FTS5.
+- **Generated CRUD screens.** `railui generate resource` writes
+  `posts.list.json`, `posts.new.json`, and `posts.edit.json`, plus migration
+  SQL and generated Rust models.
+- **Freeform Studio.** Add, move, resize, and configure nodes on a grid.
+  Undo and redo changes. Save atomically. Resolve file conflicts without
+  silent data loss.
+- **Live screen reload.** The runtime watches `screens/*.json` and reloads
+  valid edits. Bad edits keep the last good screens and show an error.
+- **Custom actions.** Register Rust actions and call them from buttons. The
+  runtime also has five built-in actions: create, save, delete, back, and
+  refresh.
+- **Native UI.** GPUI is pinned to 0.3.0. GPUI Component 1.0.0 supplies the
+  text input controls. All GPUI use stays behind `railui-ui`.
+
+## Crates
+
+| Crate | What it does |
+|---|---|
+| `railui-core` | Schema and screen types, validation, grid math, file loaders |
+| `railui-data` | SQLite migrations, CRUD, validation, FTS5 search, paging |
+| `railui-codegen` | Project template, resource generator, migration and model output |
+| `railui-ui` | Pinned GPUI wrapper, theme, widgets, static preview renderer |
+| `railui-runtime` | Native app shell, CRUD actions, live screen reload |
+| `railui-studio` | Separate freeform drag-and-drop screen builder |
+| `railui-cli` | The `railui` command |
+| `examples/shop` | Generated example project kept in the workspace |
+
+## Documentation
+
+- [Quick start](docs/quickstart.md)
+- [CLI reference](docs/cli.md)
+- [Schema format](docs/schema-format.md)
+- [Screen format](docs/screen-format.md)
+- [Studio guide](docs/studio.md)
+- [Custom actions](docs/actions.md)
+- [Architecture](docs/architecture.md)
+- [Limitations](docs/limitations.md)
+- [Performance and verification](docs/performance.md)
+- [Visual review](docs/visual-review.md)
+- [Release instructions](docs/release.md)
+- [Roadmap](docs/ROADMAP.md)
+- [Changelog](CHANGELOG.md)
+- [Licensing and attribution](docs/licensing.md)
+- [Third-party notices](THIRD_PARTY_NOTICES.md)
+
+## Requirements
+
+- Linux desktop with Wayland or X11. Wayland is the tested session.
+- Rust stable. Development used Rust 1.100.1.
+- The usual GPUI Linux build dependencies: a C compiler, `pkg-config`,
+  fontconfig, Wayland or X11, xkbcommon, and Vulkan development libraries.
+- A GPU and driver that support Vulkan.
+
+SQLite is bundled with `rusqlite`; you do not need a system SQLite package.
+
+## Status
+
+railui 1.0 is Linux-only and single-user. It has no server, login, sync,
+relations, or multi-user mode. GPUI is pre-1.0. See
+[docs/limitations.md](docs/limitations.md) for the full list.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE), [NOTICE](NOTICE),
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and
+[docs/licensing.md](docs/licensing.md).

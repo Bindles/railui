@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "id": "posts.edit",
+  "kind": "edit",
+  "resource": "Post",
+  "title": "Edit Post",
+  "grid": { "cols": 24, "row_height": 32 },
+  "nodes": [
+    { "id": "heading-1", "kind": "heading", "rect": { "x": 1, "y": 0, "w": 14, "h": 2 }, "text": "Edit Post" },
+    { "id": "field-1", "kind": "field", "rect": { "x": 1, "y": 2, "w": 14, "h": 2 }, "field": "title" },
+    { "id": "field-2", "kind": "field", "rect": { "x": 1, "y": 4, "w": 14, "h": 3 }, "field": "body" },
+    { "id": "field-3", "kind": "field", "rect": { "x": 1, "y": 7, "w": 14, "h": 2 }, "field": "published" },
+    { "id": "button-1", "kind": "button", "rect": { "x": 1, "y": 10, "w": 4, "h": 2 }, "label": "Save", "action": "save_record" },
+    { "id": "button-2", "kind": "button", "rect": { "x": 6, "y": 10, "w": 4, "h": 2 }, "label": "Delete", "action": "delete_record" },
+    { "id": "button-3", "kind": "button", "rect": { "x": 11, "y": 10, "w": 4, "h": 2 }, "label": "Back", "action": "back" }
+  ]
+}

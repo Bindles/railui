@@ -1,0 +1,12 @@
+[package]
+name = "railui-ui"
+version = "1.0.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Pinned GPUI wrapper, theme, widgets, and preview renderer for railui"
+
+[dependencies]
+railui-core = { path = "../railui-core" }
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
+gpui-component = "=1.0.0"

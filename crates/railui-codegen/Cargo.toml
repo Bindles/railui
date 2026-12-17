@@ -1,0 +1,13 @@
+[package]
+name = "railui-codegen"
+version = "1.0.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Project scaffolding and resource code generation for railui"
+
+[dependencies]
+railui-core = { path = "../railui-core" }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
