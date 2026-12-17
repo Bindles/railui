@@ -4,7 +4,10 @@ Reviewed by: Buffy (coding agent) on 2026-12-16, from screenshots captured on
 the Wayland/Hyprland test desktop with `grim`. This is an agent screenshot
 review, not a human usability study.
 
-Screenshots are kept in `docs/screenshots/`:
+Screenshots are kept in `docs/screenshots/`. On 2026-12-17 the original
+full-desktop captures were cropped to the app window so unrelated desktop
+windows are not shown. The `runtime-new`, `runtime-edit`, and `studio-reload`
+images came from a narrow tiled window (517×524); the others are 1039×524.
 
 | File | Source | What it shows |
 |---|---|---|

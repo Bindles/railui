@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// 64-bit FNV-1a content hash. It gives a stable fingerprint without adding a
-/// dependency; collisions on screen files are far less likely than the cost of
-/// a missed reload.
+/// 64-bit FNV-1a content hash. It gives a stable fingerprint without a new
+/// dependency. A collision could hide an edit until the next content change;
+/// the chance is negligible for small screen files.
 type Fingerprint = u64;
 
 fn fingerprint(bytes: &[u8]) -> Fingerprint {

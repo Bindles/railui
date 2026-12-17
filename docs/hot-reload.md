@@ -182,8 +182,9 @@ feedback and safety before Rust code swapping.
   standard error.
 - Build a small write-to-repaint harness for the 200 ms target and record
   honest results in [performance.md](performance.md).
-- Consider a kernel event backend on Linux with the 100 ms content-hash poll as
-  the portable fallback. The same-size rewrite guarantee must remain.
+- Consider moving the scan off the UI thread and a kernel event backend on
+  Linux, with the 100 ms content-hash poll as the portable fallback. The
+  same-size rewrite guarantee must remain.
 
 ### Phase 3 — Schema and migration safety (candidate)
 
@@ -242,8 +243,11 @@ rendered by host-owned built-in renderers, or the app should restart.
   same-size rewrite with an unchanged modification time triggers `poll`.
 - The watcher tests also cover unchanged scans and added, changed, and removed
   paths while ignoring non-JSON files.
-- The runtime CRUD state-flow test covers valid and invalid screen reload and
-  retaining the previous screens.
+- The runtime CRUD state-flow test loads valid edited screens and confirms the
+  new title. For invalid JSON it confirms `load_all_screens` returns an error
+  while the previously loaded screen vector is still available. It does not
+  exercise the GPUI reload handler or banner state; banner behavior was observed
+  in the 2026-12-16 smoke screenshots on the earlier watcher.
 - The workspace test suite passes with 82 tests, 0 failed (2026-12-17).
 - Live check on the rebuilt release `examples/shop` binary (2026-12-17): a
   same-size edit from `Posts` to `POSTS` with the mtime reset to the original
