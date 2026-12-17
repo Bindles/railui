@@ -1,33 +1,6 @@
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use railui_core::*;
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("railui-core-{tag}-{}-{nanos}", std::process::id()));
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 const SCHEMA: &str = r#"{
   "version": 1,
@@ -177,7 +150,7 @@ fn example_shop_project_loads_and_validates() {
 
 #[test]
 fn write_atomic_creates_parents_and_leaves_no_temp_files() {
-    let dir = TempDir::new("atomic");
+    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested/screens.json");
     write_atomic(&path, b"first").unwrap();
     write_atomic(&path, b"second").unwrap();
@@ -192,7 +165,7 @@ fn write_atomic_creates_parents_and_leaves_no_temp_files() {
 
 #[test]
 fn loaders_report_file_context_and_reject_mismatched_ids() {
-    let dir = TempDir::new("loaders");
+    let dir = tempfile::tempdir().unwrap();
     let missing = load_schema(dir.path()).unwrap_err();
     assert!(missing.iter().any(|error| error.code == "RAILUI_SCHEMA_IO"));
 
