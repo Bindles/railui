@@ -1,7 +1,8 @@
 # Release and distribution
 
-railui 1.0.0 is a Linux release built from source. There is no crates.io
-publication, installer, auto-update, or network service.
+railui 1.0.0 is a Linux release built from source and published on GitHub.
+There is no crates.io publication yet, installer, auto-update, or network
+service.
 
 ## Build the release artifact
 
@@ -25,6 +26,19 @@ It then stages and writes:
 dist/railui-1.0.0-x86_64-linux.tar.gz
 dist/railui-1.0.0-x86_64-linux.tar.gz.sha256
 ```
+
+## GitHub release
+
+Source repository: <https://github.com/Bindles/railui>. The 1.0.0 release at
+<https://github.com/Bindles/railui/releases/tag/v1.0.0> carries two assets:
+
+- `railui-1.0.0-x86_64-linux.tar.gz`
+- `railui-1.0.0-x86_64-linux.tar.gz.sha256`
+
+`scripts/release.sh` builds and checks the local artifacts only. It does not
+tag, push, upload, or publish. The maintainer creates the tag and GitHub
+release, then uploads both assets. The framework crates are not published to
+crates.io in 1.0.
 
 ## Tarball layout
 
@@ -105,11 +119,27 @@ Verified during the 2026-12-16 close-out on the Wayland test desktop:
 - Extracted `bin/railui-studio` opened a window on the studio demo fixture.
 - Extracted `bin/shop` opened a window on the build machine and stayed alive
   for 2 seconds.
-- Workspace formatting, 81 tests, warning-free `cargo check --workspace
-  --all-targets`, release build, performance measurements, and screenshot
-  review are recorded in [performance.md](performance.md),
-  [visual-review.md](visual-review.md), and [ROADMAP.md](ROADMAP.md).
+- Workspace formatting, 81 tests at first close-out, warning-free
+  `cargo check --workspace --all-targets`, release build, performance
+  measurements, and screenshot review are recorded in
+  [performance.md](performance.md), [visual-review.md](visual-review.md), and
+  [ROADMAP.md](ROADMAP.md).
 
-These checks do not publish, tag, or upload anything. They also do not prove
-X11 behavior, IME/accessibility, scroll frame rate, or every interactive UI
-path; see [limitations.md](limitations.md).
+After the 2026-12-17 hot-reload follow-up:
+
+- `ScreenWatcher` uses content hashes and has a same-size, same-mtime rewrite
+  test (`watch::tests::detects_same_size_rewrite_with_unchanged_mtime`).
+- `cargo check --workspace --all-targets` exited 0 after the watcher, codegen
+  README, and doc changes.
+- `cargo test --workspace` passed 82 tests, 0 failed.
+- A live check on the rebuilt release `examples/shop` binary confirmed a
+  same-size, unchanged-mtime screen edit triggered a reload attempt and invalid
+  JSON triggered a second attempt while the process stayed alive. Write-to-
+  repaint latency was not measured.
+- The release tarball and checksum were rebuilt and uploaded to the v1.0.0
+  release. Run `sha256sum -c` on the downloaded asset before extracting it.
+
+Running `scripts/release.sh` does not publish, tag, or upload anything.
+Publication happens through the GitHub release described above. These checks
+also do not prove X11 behavior, IME/accessibility, scroll frame rate, or every
+interactive UI path; see [limitations.md](limitations.md).

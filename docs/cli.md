@@ -139,9 +139,19 @@ Runs `generate`, then runs `cargo run` in the project folder. With `--release`,
 it runs `cargo run --release`. Standard input and output pass through to
 Cargo and the app.
 
-The app watches `screens/*.json` and reloads valid screen edits without a
-restart. A Rust change or a `schema.json` change needs a restart of this
-command.
+The app watches `screens/*.json` by content hash and reloads valid screen
+edits without a restart. This detects same-size rewrites even when the
+modification time does not change. Invalid edits keep the last good screens
+and show an error banner. A Rust, migration, `schema.json`, or `Cargo.toml`
+change needs a restart of this command. See [hot-reload.md](hot-reload.md).
+
+Runtime environment switches:
+
+| Variable | Effect |
+|---|---|
+| `RAILUI_NO_WATCH=1` | Disables screen polling. |
+| `RAILUI_START_SCREEN=<id>` | Opens a screen id such as `posts.list` at startup. |
+| `RAILUI_TRACE=1` | Prints first-render timing and one line per screen reload attempt to standard error. The reload line measures reload work, not write-to-repaint latency. |
 
 ### `railui studio`
 

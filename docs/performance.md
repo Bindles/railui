@@ -35,7 +35,7 @@ samples below rather than trimmed.
 | Search 100,000 rows under 50 ms | Final run: median **2.921 ms**, p95 **15.671 ms**, max **15.708 ms**. Earlier 3 runs: median **5.307 / 5.307 / 5.532 ms**; p95 **27.909 / 27.906 / 45.920 ms**; max **29.227 / 29.818 / 116.081 ms** | **Verified (data layer)** | Median and p95 pass in all 4 runs. Earlier run 3 had tail spikes above 50 ms (largest 116.081 ms). Keystroke-to-pixel latency in the UI is **unverified**. |
 | Scroll at 60 fps minimum | No frame counter or scroll harness was built | **Unverified** | Launch, screenshots, and unit tests do not prove frame rate. |
 | Save edit under 30 ms | Final data-layer run (`Repository::update` + commit, 100,000 rows): median **0.040 ms**, p95 **0.128 ms**, max **0.177 ms**. Earlier 2 runs: median 0.034 ms, p95 0.102–0.104 ms | **Partial** | Data layer is far under target. Full UI save-to-confirmation time was not instrumented. |
-| Screen reload under 200 ms | Live reload and invalid-file banner observed with a 0.6 s wait before screenshots | **Partial** | Reload works and keeps the old screen on error. Exact write-to-repaint latency was not logged, so the 200 ms target is not proven. |
+| Screen reload under 200 ms | Live reload and invalid-file banner observed with a 0.6 s wait before screenshots on 2026-12-16. On 2026-12-17 a live same-size, unchanged-mtime edit triggered a reload attempt on the rebuilt release binary; trace logged the attempt in 0 ms and invalid JSON triggered a second attempt. | **Partial** | Reload works and keeps the old screen on error. The 2026-12-17 check logged reload-handler time only, not write-to-repaint latency. The 200 ms target is not proven. |
 
 ### Studio release timings (informational, no 1.0 target)
 
@@ -55,6 +55,39 @@ showed the new title and a green `Screens reloaded` banner. The file was then
 replaced with invalid JSON; after 0.6 s the window kept the old layout and
 showed a red error banner naming the file and parse error. Exact latency was
 not measured more precisely than the 0.6 s script wait.
+
+That 2026-12-16 observation ran on the original modification-time-and-length
+watcher. On 2026-12-17 the watcher moved to 64-bit FNV-1a content hashes so
+same-size rewrites with an unchanged modification time are detected. The new
+behavior is covered by the unit test
+`watch::tests::detects_same_size_rewrite_with_unchanged_mtime`.
+
+### Live content-hash check, 2026-12-17
+
+On the rebuilt release `examples/shop` binary with `RAILUI_SMOKE=1
+RAILUI_TRACE=1`, the Posts list title was rewritten from `Posts` to `POSTS`.
+The file stayed 773 bytes and its mtime was reset to the original value. The
+log showed:
+
+```text
+railui: window opened
+railui: first render in 198 ms
+railui: screen reload attempt took 0 ms (910 ms after launch)
+```
+
+Writing invalid JSON triggered one more attempt:
+
+```text
+railui: screen reload attempt took 0 ms (1712 ms after launch)
+```
+
+The process stayed alive, and the screen file was restored after the check.
+This proves the content-hash watcher triggers a reload attempt for a same-size,
+unchanged-mtime edit and for an invalid edit on the live binary. It does not
+measure write-to-repaint latency, and the reload-attempt trace line covers only
+reload-handler work (parse, validate, swap or reject, state update), not the
+wait for the next poll or the final repaint. The 200 ms target is still not
+proven. See [hot-reload.md](hot-reload.md).
 
 ## Raw samples
 
@@ -158,9 +191,11 @@ RSS is `VmRSS` from `/proc/<pid>/status`; PSS is `Pss` from
 
 ## Workspace checks recorded on this build
 
-- `cargo test --workspace`: **81 passed, 0 failed** (includes the runtime CRUD
-  state-flow test and the read-only `doctor` CLI test added during close-out).
-- `cargo check --workspace --all-targets`: exit 0, no warnings.
+- `cargo test --workspace`: **82 passed, 0 failed** (includes the runtime CRUD
+  state-flow test, the same-size/same-mtime content-hash watcher test, and the
+  read-only `doctor` CLI test added during close-out).
+- `cargo check --workspace --all-targets`: exit 0, no warnings (rechecked on
+  2026-12-17 after the watcher and README changes).
 - `cargo build --release --workspace --bins --examples`: exit 0.
 - `cargo fmt --all --check`: exit 0 (run after formatting; see release
   checklist).

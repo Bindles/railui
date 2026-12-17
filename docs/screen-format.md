@@ -262,12 +262,16 @@ is static and does not run queries or actions.
 - Edit screens in Studio (`railui studio`) or in a text editor. Studio writes
   pretty JSON with two-space indent and a trailing newline. It validates
   before saving.
-- `railui dev` watches `screens/*.json` about every 100 ms.
-- A valid change swaps the in-memory screens and redraws. The target reload
-  time is under 200 ms after the write; see [limitations.md](limitations.md)
-  for what is measured.
+- `railui dev` reads and content-hashes `screens/*.json` about every 100 ms.
+  Same-size rewrites are detected even if the modification time does not
+  change. See [hot-reload.md](hot-reload.md).
+- A valid change to the whole screen set swaps the in-memory screens and
+  redraws. The target reload time is under 200 ms after the write; see
+  [limitations.md](limitations.md) and [performance.md](performance.md) for
+  what is measured.
 - An invalid change keeps the last good screens and shows an error banner
-  with the file and message. Fix the file to recover.
+  with the file and message. One broken file blocks reload of all screens.
+  Fix the file to recover; the watcher retries after the next content change.
 - If the active screen is removed, the runtime falls back to the first
   resource's list screen, or an empty welcome page.
 - `schema.json` changes are not hot-reloaded. Restart the app.

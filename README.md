@@ -68,8 +68,10 @@ The full walkthrough is in [docs/quickstart.md](docs/quickstart.md).
 - **Freeform Studio.** Add, move, resize, and configure nodes on a grid.
   Undo and redo changes. Save atomically. Resolve file conflicts without
   silent data loss.
-- **Live screen reload.** The runtime watches `screens/*.json` and reloads
-  valid edits. Bad edits keep the last good screens and show an error.
+- **Live screen reload.** The runtime watches `screens/*.json` by content
+  hash and reloads valid edits, including same-size rewrites that keep the
+  same modification time. Bad edits keep the last good screens and show an
+  error.
 - **Custom actions.** Register Rust actions and call them from buttons. The
   runtime also has five built-in actions: create, save, delete, back, and
   refresh.
@@ -98,6 +100,7 @@ The full walkthrough is in [docs/quickstart.md](docs/quickstart.md).
 - [Studio guide](docs/studio.md)
 - [Custom actions](docs/actions.md)
 - [Architecture](docs/architecture.md)
+- [Hot reload](docs/hot-reload.md)
 - [Limitations](docs/limitations.md)
 - [Performance and verification](docs/performance.md)
 - [Visual review](docs/visual-review.md)
@@ -116,6 +119,13 @@ The full walkthrough is in [docs/quickstart.md](docs/quickstart.md).
 - A GPU and driver that support Vulkan.
 
 SQLite is bundled with `rusqlite`; you do not need a system SQLite package.
+
+## Repository and releases
+
+Source: <https://github.com/Bindles/railui>. The 1.0.0 GitHub release at
+<https://github.com/Bindles/railui/releases/tag/v1.0.0> carries the Linux
+x86_64 tarball and its SHA-256 checksum. The crates are not published to
+crates.io yet.
 
 ## Status
 

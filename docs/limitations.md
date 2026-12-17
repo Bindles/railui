@@ -86,13 +86,25 @@ data.
 
 ## Hot reload
 
-- **Screens only.** `screens/*.json` reload while the app runs. Changes to
-  `schema.json`, Rust code, migrations, or `Cargo.toml` need a restart.
-- **Polling.** The runtime checks file metadata about every 100 ms. The target
-  reload time is under 200 ms after a write, but this is not guaranteed on a
-  slow or busy machine.
+- **Screens only.** Top-level `screens/*.json` files reload while the app runs.
+  Changes to `schema.json`, Rust code, custom actions, migrations, or
+  `Cargo.toml` need a restart. See [hot-reload.md](hot-reload.md) and the
+  candidate phases in [ROADMAP.md](ROADMAP.md).
+- **Content-hash polling.** About every 100 ms the runtime reads each
+  `screens/*.json` file and hashes its contents. A same-size rewrite with an
+  unchanged modification time is detected. Unreadable files are skipped, and a
+  64-bit hash collision could in theory hide a change until the next edit.
+  There are no kernel file events and no debounce. The target reload time is
+  under 200 ms after a write, but exact write-to-repaint latency is not
+  measured and is not guaranteed on a slow or busy machine.
 - **Invalid edits keep the old screens.** A broken screen file shows an error
-  banner and leaves the previous screens active. Fix the file to recover.
+  banner and leaves the previous screens active. Validation covers the whole
+  set, so one broken file blocks reload of every screen file. The watcher
+  records the broken content and retries when the file changes again; fix the
+  file to recover.
+- **Non-atomic saves can flash an error.** Studio writes atomically, but an
+  editor that truncates and rewrites a file can expose partial JSON before the
+  final content is seen.
 - **Removing the active screen** sends the app to the first resource's list
   screen, or an empty welcome page.
 - **No state-preserving reload guarantees.** Form inputs are kept on reload
@@ -130,6 +142,8 @@ data.
 - Unknown custom action names pass screen validation and fail when clicked
   with an `Unknown action: <name>` banner.
 - A Rust change needs an app restart; hot reload does not rebuild actions.
+  Rust action hot swap is a candidate phase in [hot-reload.md](hot-reload.md),
+  not a 1.0 feature.
 
 ## Performance
 

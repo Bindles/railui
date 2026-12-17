@@ -62,7 +62,8 @@ fn main() {
 ```
 
 After you change Rust code, restart `railui dev`. Screen files reload live;
-Rust code does not.
+Rust code does not in 1.0. A Rust generation hot swap is a roadmap candidate,
+not part of this release; see [hot-reload.md](hot-reload.md).
 
 ### Add a button
 
@@ -147,5 +148,6 @@ and that `actions::register` registers the same name.
 2. Add a button node and set its action in Studio's inspector or in the
    screen JSON.
 3. Save the screen.
-4. Restart `railui dev` if you changed Rust code.
+4. Restart `railui dev` if you changed Rust code (screen-only edits reload
+   live; see [hot-reload.md](hot-reload.md)).
 5. Click the button and check the banner or data result.

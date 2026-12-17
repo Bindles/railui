@@ -131,15 +131,18 @@ Choose a component in the palette to add it at the first free grid slot. Edit
 labels, bindings, and actions in the inspector. Use Undo and Redo as needed.
 
 Press **Save**. Studio validates the screen and writes
-`screens/posts.list.json` atomically. The running `railui dev` window reloads
-the valid screen file without a restart. Studio 1.0 has no keyboard shortcuts;
-use the toolbar and inspector buttons.
+`screens/posts.list.json` atomically. The running `railui dev` window watches
+screen files by content hash and reloads the valid screen without a restart.
+Same-size rewrites are detected even when the modification time does not
+change. Studio 1.0 has no keyboard shortcuts; use the toolbar and inspector
+buttons.
 
 If the saved file is invalid, Studio keeps the diagnostics visible and does
 not write. If another program changes the screen file while you have unsaved
 edits, Studio shows a conflict with **Overwrite** and **Discard** choices.
 
-See [docs/studio.md](studio.md) for the full builder guide.
+See [docs/studio.md](studio.md) for the full builder guide and
+[docs/hot-reload.md](hot-reload.md) for reload behavior and limits.
 
 ## 6. Change a schema label or add a field
 
@@ -188,9 +191,9 @@ pub fn register(registry: &mut ActionRegistry) {
 
 Then add a Button node in Studio with label `Archive` and action
 `posts.archive`, and save. A custom Rust change needs a restart of
-`railui dev`, because only screen files reload. Built-in actions start with
-`new_record`, `save_record`, `delete_record`, `back`, and `refresh`. See
-[docs/actions.md](actions.md).
+`railui dev`, because only screen files reload in 1.0. Built-in actions start
+with `new_record`, `save_record`, `delete_record`, `back`, and `refresh`. See
+[docs/actions.md](actions.md) and [docs/hot-reload.md](hot-reload.md).
 
 ## 8. Build a release binary
 
@@ -227,4 +230,5 @@ The output is JSON with median and p95 timings in milliseconds.
 - [Studio guide](studio.md)
 - [Custom actions](actions.md)
 - [Architecture](architecture.md)
+- [Hot reload](hot-reload.md)
 - [Limitations](limitations.md)

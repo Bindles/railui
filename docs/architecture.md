@@ -127,19 +127,27 @@ They are not required by the runtime to draw CRUD screens.
 
 ## Hot reload
 
-The runtime's `ScreenWatcher` fingerprints files in `screens/` by modification
-time and length. A GPUI task polls it about every 100 ms.
+The runtime's `ScreenWatcher` fingerprints top-level `screens/*.json` files by
+a 64-bit FNV-1a content hash. It reads each file on every scan; this catches
+same-size rewrites even when the modification time does not change. A GPUI
+task polls it about every 100 ms.
 
-- A valid change reloads all screens and swaps them in memory. The target is
-  to repaint within 200 ms of the write.
+- Any change triggers a whole-set `load_all_screens` pass. A valid set replaces
+  the in-memory screen map. The target is to repaint within 200 ms of the
+  write, but exact write-to-repaint latency is not yet measured.
 - Invalid JSON or validation errors keep the last good screens and show a
-  banner with the file name and messages.
+  banner with the file name and messages. The watcher has recorded the bad
+  content, so it retries only after the next content change.
 - If the active screen disappears, the runtime returns to the first
   resource's list screen, or an empty welcome page.
-- `schema.json` changes are ignored until restart.
-- Setting `RAILUI_NO_WATCH=1` disables screen polling. `RAILUI_START_SCREEN`
-  selects a start screen id. `RAILUI_TRACE=1` prints a first-render timing
-  line to standard error.
+- `schema.json`, migrations, Rust code, and `Cargo.toml` changes need a restart.
+  Rust actions are not hot-reloaded.
+- `RAILUI_NO_WATCH=1` disables screen polling. `RAILUI_START_SCREEN` selects a
+  start screen id. `RAILUI_TRACE=1` prints a first-render timing line and, after
+  each detected change, a screen reload attempt timing line. That line covers
+  the reload handler, not the time from write to repaint.
+- The full behavior, limits, Iron comparison, and phased roadmap are in
+  [hot-reload.md](hot-reload.md).
 
 ## Studio
 

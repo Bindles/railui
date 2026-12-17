@@ -59,6 +59,25 @@ apps, built with Rust and GPUI 0.3.0.
 - Generated Rust models include `#[allow(dead_code)]` so generated projects
   build without unused-struct warnings.
 
+### Follow-up, 2026-12-17
+
+- `ScreenWatcher` now fingerprints `screens/*.json` by 64-bit FNV-1a content
+  hash instead of modification time and length, so same-size rewrites with an
+  unchanged modification time are detected. Added
+  `watch::tests::detects_same_size_rewrite_with_unchanged_mtime`; the workspace
+  suite is now 82 tests, 0 failed.
+- `RAILUI_TRACE=1` now also prints `railui: screen reload attempt took N ms`
+  for each detected change. This measures the reload work, not write-to-repaint
+  latency.
+- Added [docs/hot-reload.md](docs/hot-reload.md): 1.0 behavior, limits,
+  Iron-informed design notes, and a dedicated roadmap category.
+- Upgraded the generated project README template and
+  [examples/shop/README.md](examples/shop/README.md) with run commands, project
+  files, live reload behavior, and framework links.
+- Published the source repository at <https://github.com/Bindles/railui> and the
+  1.0.0 GitHub release with the Linux tarball and checksum. Crates are not
+  published to crates.io.
+
 ### Known limitations
 
 See [docs/limitations.md](docs/limitations.md) and
