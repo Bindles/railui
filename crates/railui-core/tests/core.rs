@@ -1,4 +1,33 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use railui_core::*;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("railui-core-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 const SCHEMA: &str = r#"{
   "version": 1,
@@ -126,4 +155,70 @@ fn grid_math_expected() {
     assert_eq!(r.x + r.w, COLS);
     assert_eq!(r.y + r.h, MAX_ROWS);
     assert!(r.w >= 3 && r.h >= 2);
+}
+
+#[test]
+fn example_shop_project_loads_and_validates() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("workspace root");
+    let project = root.join("examples/shop");
+    let schema = load_schema(&project).expect("example schema loads");
+    assert_eq!(schema.resources.len(), 1);
+    let post = schema.resource("Post").expect("Post resource");
+    assert_eq!(post.table, "posts");
+    assert!(post.has_searchable_fields());
+
+    let screens = load_all_screens(&project, &schema).expect("example screens load");
+    let ids: Vec<&str> = screens.iter().map(|screen| screen.id.as_str()).collect();
+    assert_eq!(ids, ["posts.edit", "posts.list", "posts.new"]);
+}
+
+#[test]
+fn write_atomic_creates_parents_and_leaves_no_temp_files() {
+    let dir = TempDir::new("atomic");
+    let path = dir.path().join("nested/screens.json");
+    write_atomic(&path, b"first").unwrap();
+    write_atomic(&path, b"second").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"second");
+
+    let names: Vec<String> = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["screens.json"]);
+}
+
+#[test]
+fn loaders_report_file_context_and_reject_mismatched_ids() {
+    let dir = TempDir::new("loaders");
+    let missing = load_schema(dir.path()).unwrap_err();
+    assert!(missing.iter().any(|error| error.code == "RAILUI_SCHEMA_IO"));
+
+    let project = dir.path();
+    fs::write(project.join("schema.json"), SCHEMA).unwrap();
+    fs::create_dir_all(project.join("screens")).unwrap();
+    fs::write(
+        project.join("screens/posts.list.json"),
+        r#"{
+          "version": 1,
+          "id": "post.list",
+          "kind": "list",
+          "resource": "Post",
+          "title": "Posts",
+          "grid": { "cols": 24, "row_height": 32 },
+          "nodes": [
+            { "id": "table-1", "kind": "table", "rect": { "x": 1, "y": 3, "w": 22, "h": 14 }, "columns": ["title"] }
+          ]
+        }"#,
+    )
+    .unwrap();
+    let schema = load_schema(project).unwrap();
+    let errors = load_all_screens(project, &schema).unwrap_err();
+    assert!(errors.iter().any(|error| error.code == "RAILUI_SCREEN_ID"));
+    assert!(
+        errors.iter().all(|error| error.path.contains("screens")),
+        "error paths should point at the screen file: {errors:?}"
+    );
 }

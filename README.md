@@ -1,5 +1,7 @@
 # railui
 
+[![CI](https://github.com/Bindles/railui/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Bindles/railui/actions/workflows/ci.yml)
+
 railui is a Rails-like native desktop framework for internal CRUD apps. Write a
 resource once. railui gives you a local SQLite table, validation, CRUD queries,
 and working list, new, and edit screens. Screens are freeform layout files on a
@@ -109,6 +111,21 @@ The full walkthrough is in [docs/quickstart.md](docs/quickstart.md).
 - [Changelog](CHANGELOG.md)
 - [Licensing and attribution](docs/licensing.md)
 - [Third-party notices](THIRD_PARTY_NOTICES.md)
+
+## Development
+
+GitHub Actions runs on Ubuntu for pushes to `main` and for pull requests:
+
+```bash
+cargo fmt --all --check
+cargo check --workspace --all-targets --locked
+cargo test --workspace --locked
+```
+
+Run the same commands locally. Tests cover the core, data, codegen, CLI, UI
+grid math, runtime state flow, and Studio state. They do not prove window
+launch, rendering, or input; use [docs/limitations.md](docs/limitations.md)
+for the checks that still need a desktop.
 
 ## Requirements
 

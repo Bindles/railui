@@ -191,7 +191,7 @@ RSS is `VmRSS` from `/proc/<pid>/status`; PSS is `Pss` from
 
 ## Workspace checks recorded on this build
 
-- `cargo test --workspace`: **82 passed, 0 failed** (includes the runtime CRUD
+- `cargo test --workspace`: **85 passed, 0 failed** (includes the runtime CRUD
   state-flow test, the same-size/same-mtime content-hash watcher test, and the
   read-only `doctor` CLI test added during close-out).
 - `cargo check --workspace --all-targets`: exit 0, no warnings (rechecked on

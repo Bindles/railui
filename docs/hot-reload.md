@@ -248,7 +248,7 @@ rendered by host-owned built-in renderers, or the app should restart.
   while the previously loaded screen vector is still available. It does not
   exercise the GPUI reload handler or banner state; banner behavior was observed
   in the 2026-12-16 smoke screenshots on the earlier watcher.
-- The workspace test suite passes with 82 tests, 0 failed (2026-12-17).
+- The workspace test suite passes with 85 tests, 0 failed (2026-12-17).
 - Live check on the rebuilt release `examples/shop` binary (2026-12-17): a
   same-size edit from `Posts` to `POSTS` with the mtime reset to the original
   value triggered a reload attempt (`railui: screen reload attempt took 0 ms

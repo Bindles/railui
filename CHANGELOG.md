@@ -77,6 +77,10 @@ apps, built with Rust and GPUI 0.3.0.
 - Published the source repository at <https://github.com/Bindles/railui> and the
   1.0.0 GitHub release with the Linux tarball and checksum. Crates are not
   published to crates.io.
+- Added GitHub Actions CI (`.github/workflows/ci.yml`) running formatting, an
+  all-targets check, and the workspace tests on Linux. Added core
+  tests for the shipped `examples/shop` project, atomic writes, and loader
+  error paths; the workspace suite is now 85 tests.
 
 ### Known limitations
 
