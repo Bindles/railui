@@ -1,0 +1,74 @@
+{
+  "version": 1,
+  "id": "tasks.list",
+  "kind": "list",
+  "resource": "Task",
+  "title": "Tasklist / Roadmap",
+  "grid": {
+    "cols": 24,
+    "row_height": 32
+  },
+  "nodes": [
+    {
+      "id": "text-1",
+      "rect": {
+        "x": 1,
+        "y": 0,
+        "w": 22,
+        "h": 1
+      },
+      "kind": "text",
+      "text": "Track railui's post-1.0 roadmap tasks. Click a column header to sort or a task to edit it."
+    },
+    {
+      "id": "search-1",
+      "rect": {
+        "x": 1,
+        "y": 1,
+        "w": 8,
+        "h": 2
+      },
+      "kind": "search",
+      "placeholder": "Search tasks, phases, details"
+    },
+    {
+      "id": "new-1",
+      "rect": {
+        "x": 17,
+        "y": 1,
+        "w": 6,
+        "h": 2
+      },
+      "kind": "button",
+      "label": "New Task",
+      "action": "new_record"
+    },
+    {
+      "id": "table-1",
+      "rect": {
+        "x": 1,
+        "y": 4,
+        "w": 22,
+        "h": 16
+      },
+      "kind": "table",
+      "columns": [
+        "title",
+        "phase",
+        "status",
+        "priority"
+      ]
+    },
+    {
+      "id": "text-2",
+      "rect": {
+        "x": 1,
+        "y": 20,
+        "w": 22,
+        "h": 1
+      },
+      "kind": "text",
+      "text": "Use Mark Done or Reopen on a task's edit screen. Priority 1 = high, 2 = normal, 3 = later."
+    }
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "resources": [
+    {
+      "name": "Task",
+      "table": "tasks",
+      "fields": [
+        {
+          "name": "title",
+          "type": "text",
+          "required": true,
+          "unique": false,
+          "searchable": true,
+          "in_list": true,
+          "search_weight": 4.0
+        },
+        {
+          "name": "phase",
+          "type": "text",
+          "required": true,
+          "unique": false,
+          "searchable": true,
+          "in_list": true,
+          "search_weight": 2.0
+        },
+        {
+          "name": "status",
+          "type": "text",
+          "required": true,
+          "unique": false,
+          "searchable": true,
+          "in_list": true,
+          "default": "planned"
+        },
+        {
+          "name": "priority",
+          "type": "integer",
+          "required": true,
+          "unique": false,
+          "searchable": false,
+          "in_list": true,
+          "default": 2
+        },
+        {
+          "name": "details",
+          "type": "long_text",
+          "required": false,
+          "unique": false,
+          "searchable": true,
+          "in_list": false
+        }
+      ]
+    }
+  ]
+}

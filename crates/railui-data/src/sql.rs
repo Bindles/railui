@@ -79,12 +79,20 @@ pub fn select_columns_sql(resource: &Resource) -> Result<String, DataError> {
     Ok(cols.join(", "))
 }
 
-/// Turn arbitrary user search text into a safe FTS5 MATCH expression.
+/// One parsed search input: either an unquoted set of terms joined with AND,
+/// or a quoted phrase (keeping the original terms and whether quotes were used).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchTerms {
+    pub quoted: bool,
+    pub terms: Vec<String>,
+}
+
+/// Parse arbitrary user search text into safe terms.
 ///
-/// Normal input becomes quoted prefix tokens joined with an implicit AND.
-/// Input wrapped in double quotes becomes a quoted phrase.
-/// Returns `None` when the input has no searchable terms.
-pub fn build_fts_query(input: &str) -> Option<String> {
+/// Terms are runs of Unicode alphanumeric characters or underscores. Input
+/// wrapped in double quotes is marked as a phrase. Returns `None` when there
+/// are no searchable terms.
+pub fn parse_search(input: &str) -> Option<SearchTerms> {
     let trimmed = input.trim();
     let quoted = trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"');
     let inner = if quoted {
@@ -107,17 +115,84 @@ pub fn build_fts_query(input: &str) -> Option<String> {
     if terms.is_empty() {
         return None;
     }
-    if quoted {
-        Some(format!("\"{}\"", terms.join(" ")))
+    Some(SearchTerms { quoted, terms })
+}
+
+/// Build a safe unicode61 FTS5 MATCH expression: quoted prefix tokens joined
+/// with an implicit AND, or a quoted phrase.
+pub fn render_prefix_query(search: &SearchTerms) -> String {
+    if search.quoted {
+        format!("\"{}\"", search.terms.join(" "))
     } else {
-        Some(
-            terms
-                .into_iter()
-                .map(|term| format!("\"{term}\"*"))
-                .collect::<Vec<_>>()
-                .join(" "),
-        )
+        search
+            .terms
+            .iter()
+            .map(|term| format!("\"{term}\"*"))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
+}
+
+/// Build a safe trigram FTS5 MATCH expression. Trigram tokens search for a
+/// substring instead of a prefix, so terms are quoted without a trailing `*`.
+pub fn render_trigram_query(search: &SearchTerms) -> String {
+    if search.quoted {
+        format!("\"{}\"", search.terms.join(" "))
+    } else {
+        search
+            .terms
+            .iter()
+            .map(|term| format!("\"{term}\""))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// Return true when a Unicode scalar is in a CJK script range that unicode61
+/// keeps as one token but users commonly search as a substring.
+pub fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x1100..=0x11FF
+            | 0x3040..=0x30FF
+            | 0x3100..=0x31BF
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF66..=0xFF9F
+            | 0x20000..=0x2FA1F
+            | 0x30000..=0x3134A
+            | 0x31350..=0x323AF
+    )
+}
+
+pub fn contains_cjk(value: &str) -> bool {
+    value.chars().any(is_cjk_char)
+}
+
+/// FTS5 trigram tokenizes each 3-character sequence. A query can use it only
+/// when every term has at least 3 characters; shorter terms fall back to a
+/// substring scan that also supports legacy databases without the CJK index.
+pub fn trigram_eligible(search: &SearchTerms) -> bool {
+    if search.terms.is_empty() {
+        return false;
+    }
+    if search.quoted {
+        search.terms.join(" ").chars().count() >= 3
+    } else {
+        search.terms.iter().all(|term| term.chars().count() >= 3)
+    }
+}
+
+/// Turn arbitrary user search text into a safe FTS5 MATCH expression.
+///
+/// Normal input becomes quoted prefix tokens joined with an implicit AND.
+/// Input wrapped in double quotes becomes a quoted phrase.
+/// Returns `None` when the input has no searchable terms.
+pub fn build_fts_query(input: &str) -> Option<String> {
+    parse_search(input).map(|search| render_prefix_query(&search))
 }
 
 pub fn page_limit(limit: u32) -> u32 {

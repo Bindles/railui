@@ -31,6 +31,9 @@ railui generate resource Post title:text:required:searchable \
 railui dev
 ```
 
+Add `--vendor` to `railui new` if you want the four framework crates copied
+into the project so it builds without a path dependency on the checkout.
+
 The first `railui dev` builds the generated app and opens a native window. The
 first screen is an empty Posts list with search, a New Post button, and a
 table. Click New Post to create a row. Click a row to edit it.
@@ -51,9 +54,11 @@ Build the app binary with:
 railui build --release
 ```
 
-The binary is at `target/release/railui-shop`. It reads the project files from
-the project folder, so keep that folder with the app. See
-[Limitations](docs/limitations.md).
+The binary is at `target/release/railui-shop`. It finds the project folder at
+runtime from `RAILUI_PROJECT_DIR`, the current directory, or the executable
+directory (each directory search checks up to 8 ancestor levels), and reads
+the project files from there. Keep that folder with the app; a copied binary alone is not standalone.
+See [Limitations](docs/limitations.md).
 
 The full walkthrough is in [docs/quickstart.md](docs/quickstart.md).
 
@@ -63,20 +68,41 @@ The full walkthrough is in [docs/quickstart.md](docs/quickstart.md).
   adds the table, system fields, validation, CRUD queries, and typed Rust
   models.
 - **Local SQLite.** Each project uses `railui.db` in the project folder.
-  Migrations run on startup. Search uses SQLite FTS5.
+  Migrations run on startup. Search uses SQLite FTS5 with field weights and
+  CJK substring support.
 - **Generated CRUD screens.** `railui generate resource` writes
   `posts.list.json`, `posts.new.json`, and `posts.edit.json`, plus migration
   SQL and generated Rust models.
+- **Field edit migrations.** `railui generate resource ... --alter` adds
+  fields and updates unique/searchable indexes with a generated migration,
+  while preserving existing labels and screens; new unique fields cannot use
+  a non-null default, and destructive changes are refused with hand-written
+  migration guidance.
 - **Freeform Studio.** Add, move, resize, and configure nodes on a grid.
   Undo and redo changes. Save atomically. Resolve file conflicts without
-  silent data loss.
+  silent data loss. Keyboard shortcuts cover save, undo/redo, delete, and
+  escape; unsaved edits are recovered after a restart and closing with unsaved
+  edits shows a Save & Close / Discard & Close / Cancel prompt.
 - **Live screen reload.** The runtime watches `screens/*.json` by content
   hash and reloads valid edits, including same-size rewrites that keep the
-  same modification time. Bad edits keep the last good screens and show an
-  error.
-- **Custom actions.** Register Rust actions and call them from buttons. The
-  runtime also has five built-in actions: create, save, delete, back, and
-  refresh.
+  same modification time. The success notice shows reload time in ms. Bad
+  edits keep the last good screens; a short settling window avoids error
+  flashes from two-step saves, and broken files retry about every 500 ms until
+  fixed. A `schema.json` edit shows a restart notice and is never applied by
+  the watcher; startup checks schema/database mismatches with a migrate hint.
+- **Self-contained and portable.** `railui new --vendor` copies the framework
+  crates into the project for a relative path build, and generated apps find
+  their project folder at runtime instead of using a compile-time checkout
+  path.
+- **Search controls.** Set `search_weight` on searchable fields in
+  `schema.json`, or add `:weight=<n>` in `railui generate resource`. Weighted
+  BM25 orders results when no column sort is active. New databases also get an
+  FTS5 trigram index for CJK substring search; short terms and older databases
+  use a safe fallback scan. See [Search](docs/search.md).
+- **Custom actions.** Register Rust actions and call them from buttons. Sync
+  actions run on the UI thread; async actions run on worker threads and can
+  open the project repository. The runtime also has five built-in actions:
+  create, save, delete, back, and refresh.
 - **Native UI.** GPUI is pinned to 0.3.0. GPUI Component 1.0.0 supplies the
   text input controls. All GPUI use stays behind `railui-ui`.
 
@@ -92,21 +118,27 @@ The full walkthrough is in [docs/quickstart.md](docs/quickstart.md).
 | `railui-studio` | Separate freeform drag-and-drop screen builder |
 | `railui-cli` | The `railui` command |
 | `examples/shop` | Generated example project kept in the workspace |
+| `examples/roadmap` | Tasklist / Roadmap UI example seeded from the project roadmap |
 
 ## Documentation
 
 - [Quick start](docs/quickstart.md)
+- [Tasklist / Roadmap example](docs/tasklist.md)
 - [CLI reference](docs/cli.md)
 - [Schema format](docs/schema-format.md)
+- [Search, ranking, and CJK](docs/search.md)
 - [Screen format](docs/screen-format.md)
 - [Studio guide](docs/studio.md)
 - [Custom actions](docs/actions.md)
 - [Architecture](docs/architecture.md)
 - [Hot reload](docs/hot-reload.md)
+- [Development loop](docs/dev-loop.md)
+- [Accessibility audit](docs/accessibility.md)
 - [Limitations](docs/limitations.md)
 - [Performance and verification](docs/performance.md)
 - [Visual review](docs/visual-review.md)
 - [Release instructions](docs/release.md)
+- [macOS and Windows review](docs/platform-support.md)
 - [Roadmap](docs/ROADMAP.md)
 - [Changelog](CHANGELOG.md)
 - [Licensing and attribution](docs/licensing.md)
@@ -129,7 +161,9 @@ for the checks that still need a desktop.
 
 ## Requirements
 
-- Linux desktop with Wayland or X11. Wayland is the tested session.
+- Linux desktop with Wayland or X11. Wayland is the primary tested session;
+  X11 passes an isolated Xwayland smoke, while a full native Xorg desktop
+  session is unverified.
 - Rust stable. Development used Rust 1.100.1.
 - The usual GPUI Linux build dependencies: a C compiler, `pkg-config`,
   fontconfig, Wayland or X11, xkbcommon, and Vulkan development libraries.

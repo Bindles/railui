@@ -34,6 +34,65 @@ impl RuntimeStore {
         self.repo.schema()
     }
 
+    /// Check that every schema resource has its table and expected columns in
+    /// the open database. Startup calls this after applying pending migrations
+    /// so a schema/database mismatch fails with a clear message instead of
+    /// failing later on a query.
+    pub fn verify_schema_matches_database(&self) -> Result<(), String> {
+        let conn = self.repo.connection();
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .map_err(|err| format!("could not inspect railui.db tables: {err}"))?;
+        let tables: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|err| format!("could not inspect railui.db tables: {err}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("could not inspect railui.db tables: {err}"))?;
+        drop(stmt);
+
+        for resource in &self.repo.schema().resources {
+            let table = resource.table.as_str();
+            if !tables.iter().any(|name| name == table) {
+                return Err(format!(
+                    "resource `{}` (table `{}`) does not match railui.db: table is missing. Match schema.json, migrations, and the database (run `railui migrate` if needed), then restart.",
+                    resource.name, table
+                ));
+            }
+            let quoted = table.replace('"', "\"\"");
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA table_info(\"{quoted}\")"))
+                .map_err(|err| format!("could not inspect table `{table}`: {err}"))?;
+            let columns: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|err| format!("could not inspect table `{table}`: {err}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| format!("could not inspect table `{table}`: {err}"))?;
+            drop(stmt);
+
+            let mut expected = vec!["id".to_string()];
+            expected.extend(resource.fields.iter().map(|field| field.name.clone()));
+            expected.push("created_at".to_string());
+            expected.push("updated_at".to_string());
+            let missing: Vec<String> = expected
+                .into_iter()
+                .filter(|column| !columns.iter().any(|existing| existing == column))
+                .collect();
+            if !missing.is_empty() {
+                return Err(format!(
+                    "resource `{}` (table `{}`) does not match railui.db: missing column(s) {}. Match schema.json, migrations, and the database (run `railui migrate` if needed), then restart.",
+                    resource.name,
+                    table,
+                    missing
+                        .iter()
+                        .map(|column| format!("`{column}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn list(&self, resource: &str, query: &ListQuery) -> Result<ListResult, DataError> {
         self.repo.list(resource, query)
     }

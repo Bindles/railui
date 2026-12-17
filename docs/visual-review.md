@@ -86,3 +86,132 @@ in the temp runtime fixture, palette/Layers needing a scroll at about 508 px
 height, and Studio top-bar title/status-path ellipsis at narrow width. The
 unreviewed states above remain unverified and should be checked by a person
 before treating the visuals as production-ready.
+
+## 2026-12-17 default-size state review
+
+Reviewed by: Buffy (coding agent) on 2026-12-17 from screenshots at the
+default window sizes. This section supplements the earlier review above; the
+seven original narrow captures stay in place as history. It is an agent
+screenshot review, not a human usability study.
+
+The seven state captures were produced by `python3 scripts/capture_review.py`
+(requires built `target/debug/roadmap` and `target/debug/railui-studio`
+binaries plus `sway`, `swaymsg`, `Xwayland`, `grim`, `libX11`, and `libXtst`).
+The Studio close-prompt capture was produced by
+`python3 scripts/studio_smoke.py --screenshot docs/screenshots/studio-close-prompt-1400x900.png`. Each state ran
+in a fresh temporary project copy inside an isolated headless Sway + Xwayland
+session, with the output size equal to the app's default window size: the
+runtime at 1240×800 and Studio at 1400×900. Both apps were X11 clients under
+Xwayland, and pointer events were injected with XTest. Temporary directories,
+editor windows, and processes were cleaned up after capture.
+
+| File | State | Size | What it shows |
+|---|---|---|---|
+| `runtime-new-1240x800.png` | Runtime new form for the roadmap example (`RAILUI_START_SCREEN=tasks.new`) | 1240×800 | Sidebar with `Tasks`; `New Task` heading; empty Title and Phase fields; default `planned` status and priority `2`; empty Details area; help text; Save and Back buttons |
+| `runtime-edit-1240x800.png` | Runtime edit form for a seeded roadmap task (`RAILUI_START_SCREEN=tasks.edit`) | 1240×800 | Loaded title `macOS and Windows review`, phase `Distribution`, status `done`, priority `3`, and Details text including the appended Done note; Save, Mark Done, Reopen, Delete, and Back buttons; help text including the reload note |
+| `runtime-error-1240x800.png` | Runtime validation error after clicking Save with required Title and Phase empty | 1240×800 | Red banner `Please fix the highlighted fields.`; red Title and Phase label rows with inline `Title is required` and `Phase is required` messages; empty inputs; Save and Back still visible |
+| `studio-selected-1400x900.png` | Studio with the Search node selected | 1400×900 | Full top bar (`Saved`); all screens, component kinds, and layers visible; canvas with Search selected; selection outline and east/south/south-east handles; inspector showing `Search · search-1` and its Placeholder input; Duplicate and Delete buttons |
+| `studio-drag-1400x900.png` | Studio mid-drag, with the pointer button held while moving the Search node | 1400×900 | Search still drawn at its original position; translucent drag target with cyan outline and handles near the bottom of the page; `Saved` badge; inspector and Layers still show Search |
+| `studio-resize-1400x900.png` | Studio mid-resize, with the pointer button held on the Search node's east handle | 1400×900 | Preview width extended two columns; selection outline and handles on the new bounds; original Search content stays at the left; `Saved` badge |
+| `studio-conflict-1400x900.png` | Studio conflict after committing the move and editing the screen file externally | 1400×900 | Red `Unsaved` badge; moved Search node selected below the table; status bar shows red `File changed on disk. Choose Overwrite or Discard.` with red Overwrite and Discard buttons; inspector and Layers stay populated |
+| `studio-close-prompt-1400x900.png` | Studio dirty-close prompt from `python3 scripts/studio_smoke.py --screenshot docs/screenshots/studio-close-prompt-1400x900.png` | 1400×900 | Dimmed Studio behind a centered `Unsaved changes` dialog asking `Save changes to posts.list before closing?` with `Save & Close`, `Discard & Close`, and `Cancel` buttons; status bar shows `Save or discard your changes before closing.` |
+
+### What was reviewed
+
+- **Runtime new form (`runtime-new-1240x800.png`)**: The default-size layout is
+  spacious and readable. The sidebar shows `roadmap` on one clean line and the
+  active `Tasks` entry. The `New Task` heading, five labels, default values
+  (`planned`, `2`), fields, two-column help text, and `Save`/`Back` buttons are
+  all visible with no clipping or overlap. There is no required-field marker on
+  Title or Phase before submitting.
+- **Runtime edit form (`runtime-edit-1240x800.png`)**: The recaptured seeded
+  record loads with the title on one line, phase `Distribution`, status `done`
+  (this seeded task is complete), and priority `3`. The Details text wraps
+  inside its field and shows the appended Done note through `Linux-`; the
+  remaining text is below the visible area of the three-line text field, with
+  no overlap on the buttons. `Save`, `Mark Done`, `Reopen`, `Delete`, and
+  `Back` labels are complete and separated into two rows. The right-hand note
+  `Mark Done/Reopen reload the saved row.` is readable, though it is the only
+  on-screen warning that these actions can replace unsaved form edits.
+- **Runtime validation error (`runtime-error-1240x800.png`)**: Clicking Save with
+  empty required fields shows the full-width red error banner under the header;
+  the form moves down cleanly and all controls remain visible. **Finding, fixed
+  and recaptured:** the first capture showed only the generic banner and red
+  Title/Phase labels; the per-field messages were clipped below the inputs in
+  the 64 px field boxes. The runtime now shows each field error in the label
+  row, and the recaptured screenshot was re-reviewed: `Title is required` and
+  `Phase is required` are visible in red beside the labels with no overlap or
+  clipping. The unrelated labels (Status, Priority, Details) keep their normal
+  muted color.
+- **Studio selected state (`studio-selected-1400x900.png`)**: At the default
+  1400×900 size, the previous narrow-window problems are gone: every toolbar
+  button label fits, all seven component kinds and the whole Layers list are
+  visible without scrolling, and the inspector shows the Search node's
+  Placeholder input plus Duplicate/Delete. The cyan selection border and three
+  resize handles sit cleanly on the Search node. The bottom-left file path is
+  truncated with an ellipsis because of the long temporary directory path
+  (`/tmp/railui-capture-review-…`), not because of the default window width.
+- **Studio drag state (`studio-drag-1400x900.png`)**: The drag preview is clear:
+  a translucent cyan-outlined target with handles appears at the snapped
+  destination below the table while the original Search node remains rendered
+  at its source position. The `Saved` badge correctly remains unchanged while
+  the drag is not committed. The inspector and Layers highlight stays on
+  Search. The preview contains no dragged content (only tint/outline), which is
+  understandable but could be mistaken for an empty slot at a glance.
+- **Studio resize state (`studio-resize-1400x900.png`)**: Dragging the east
+  handle shows the preview extending two columns to the right, with the outline
+  and handles on the new bounds. The overlap with the original node is darker
+  than the newly added extension; the boundary is still easy to read, and the
+  Search content stays anchored at the left. The `Saved` badge stays in place
+  during the uncommitted preview.
+- **Studio conflict state (`studio-conflict-1400x900.png`)**: After the move
+  commits, the top bar changes to the red `Unsaved` badge, and the moved Search
+  node is selected below the table. After the external file edit, the status
+  bar shows the red message `File changed on disk. Choose Overwrite or
+  Discard.` and both action buttons (`Overwrite` red, `Discard` secondary) fit
+  cleanly at the right. The path truncates earlier to make room, with no
+  overlap. The inspector and Layers remain usable.
+
+### Not verified in this review
+
+- Pointer drag/resize feel, snapping feel, hover states, text focus rings,
+  keyboard shortcuts, IME composition, clipboard behavior, high-DPI scaling,
+  and scroll smoothness/frame rate.
+- This ran apps as X11 clients under Xwayland in isolated headless Sway, not a
+  full desktop X11 session or another compositor. Window decoration, focus
+  policy, and desktop integration were not reviewed.
+- Runtime states not captured at default size: list screen, delete confirmation,
+  custom action messages, search/sort/paging feedback, and reload/error banners
+  (reload states have the older narrow captures above).
+- Studio states not captured: Diagnostics panel, Duplicate/Delete button
+  results, validation-blocked save, Overwrite/Discard click results, and
+  external clean reload at default size (the older narrow `studio-reload.png`
+  covers that interaction). Screen reader output and accessibility semantics
+  were not tested.
+
+A separate X11 artifact, `x11-session-1240x800.png`, was captured by
+`python3 scripts/x11_smoke.py --screenshot docs/screenshots/x11-session-1240x800.png`
+(release shop as a pure X11 client under Xwayland, 1240×800): it shows the list
+screen after a pointer/keyboard-created row `x11 smoke`, a live title reload
+with the green `Screens reloaded in 0 ms` notice, and the green
+`schema.json changed. Restart the app to apply schema changes.` notice. The
+title, both notices, table header, and saved row are readable with no overlap;
+the long `schema.json changed` message fits on one line at this width.
+
+The Studio dirty-close prompt (`studio-close-prompt-1400x900.png`, captured by
+`scripts/studio_smoke.py`) was also viewed: the dimmed background, centered
+`Unsaved changes` dialog, question text, and all three button labels are
+readable with no overlap or clipping.
+
+### Outcome
+
+All seven default-size captures, the Studio close-prompt capture, and the X11
+session artifact were viewed and match their intended states. The per-field validation message clipping found in
+the first error capture was fixed in the runtime (field errors now render in
+the label row) and the recaptured screenshot was re-reviewed. No blocking
+layout defect remains in the Studio states or runtime new/edit/error captures.
+The new captures cover the runtime validation error and Studio
+selection/drag/resize/conflict visuals that the earlier review listed as
+unreviewed; pointer feel, input methods, accessibility, and real-desktop
+behavior remain unverified and should be checked by a person before treating
+the visuals as production-ready.

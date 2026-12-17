@@ -20,6 +20,7 @@ pub fn field(
         unique,
         searchable,
         in_list,
+        search_weight: 1.0,
         label: None,
         default,
     }
@@ -105,6 +106,46 @@ CREATE VIRTUAL TABLE "railui_fts_posts" USING fts5(
   content='posts', content_rowid='id',
   tokenize='unicode61 remove_diacritics 2'
 );
+CREATE VIRTUAL TABLE "railui_fts_posts_cjk" USING fts5(
+  "title", "body",
+  content='posts', content_rowid='id',
+  tokenize='trigram remove_diacritics 2'
+);
+CREATE TRIGGER "railui_ai_posts" AFTER INSERT ON "posts" BEGIN
+  INSERT INTO "railui_fts_posts"(rowid, "title", "body") VALUES (new."id", new."title", new."body");
+  INSERT INTO "railui_fts_posts_cjk"(rowid, "title", "body") VALUES (new."id", new."title", new."body");
+END;
+CREATE TRIGGER "railui_ad_posts" AFTER DELETE ON "posts" BEGIN
+  INSERT INTO "railui_fts_posts"("railui_fts_posts", rowid, "title", "body")
+  VALUES ('delete', old."id", old."title", old."body");
+  INSERT INTO "railui_fts_posts_cjk"("railui_fts_posts_cjk", rowid, "title", "body")
+  VALUES ('delete', old."id", old."title", old."body");
+END;
+CREATE TRIGGER "railui_au_posts" AFTER UPDATE ON "posts" BEGIN
+  INSERT INTO "railui_fts_posts"("railui_fts_posts", rowid, "title", "body")
+  VALUES ('delete', old."id", old."title", old."body");
+  INSERT INTO "railui_fts_posts"(rowid, "title", "body") VALUES (new."id", new."title", new."body");
+  INSERT INTO "railui_fts_posts_cjk"("railui_fts_posts_cjk", rowid, "title", "body")
+  VALUES ('delete', old."id", old."title", old."body");
+  INSERT INTO "railui_fts_posts_cjk"(rowid, "title", "body") VALUES (new."id", new."title", new."body");
+END;
+"#;
+
+/// DDL from railui 1.0 before the CJK trigram index existed.
+pub const POSTS_DDL_LEGACY: &str = r#"
+CREATE TABLE "posts" (
+  "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+  "title" TEXT NOT NULL,
+  "body" TEXT,
+  "published" INTEGER DEFAULT 0 CHECK ("published" IS NULL OR "published" IN (0,1)),
+  "created_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  "updated_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE VIRTUAL TABLE "railui_fts_posts" USING fts5(
+  "title", "body",
+  content='posts', content_rowid='id',
+  tokenize='unicode61 remove_diacritics 2'
+);
 CREATE TRIGGER "railui_ai_posts" AFTER INSERT ON "posts" BEGIN
   INSERT INTO "railui_fts_posts"(rowid, "title", "body") VALUES (new."id", new."title", new."body");
 END;
@@ -136,8 +177,18 @@ CREATE UNIQUE INDEX "railui_uq_items_code" ON "items" ("code");
 "#;
 
 pub fn posts_repo() -> Repository {
-    let repo = Repository::open_in_memory(post_schema()).unwrap();
+    posts_repo_with_schema(post_schema())
+}
+
+pub fn posts_repo_with_schema(schema: Schema) -> Repository {
+    let repo = Repository::open_in_memory(schema).unwrap();
     repo.connection().execute_batch(POSTS_DDL).unwrap();
+    repo
+}
+
+pub fn legacy_posts_repo() -> Repository {
+    let repo = Repository::open_in_memory(post_schema()).unwrap();
+    repo.connection().execute_batch(POSTS_DDL_LEGACY).unwrap();
     repo
 }
 

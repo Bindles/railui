@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use railui_core::{
     Node, NodeBody, Resource, Schema, ScreenDoc, ScreenKind, humanize, load_all_screens,
@@ -15,12 +15,14 @@ use railui_ui::{
     new_input, new_textarea, notice_banner, on_input_change, textarea_value,
 };
 
-use crate::actions::{ActionContext, ActionOutcome, ActionRegistry};
+use crate::actions::{
+    ActionContext, ActionEntry, ActionOutcome, ActionRegistry, ActionTask, PendingAction,
+};
 use crate::model::{
     DeleteArm, FormValues, blank_form, display_value, form_to_record, record_to_form,
 };
 use crate::store::{RuntimeStore, map_data_error};
-use crate::watch::ScreenWatcher;
+use crate::watch::{FailureAction, ReloadFlow, SchemaWatcher, ScreenWatcher, WATCH_POLL_INTERVAL};
 use crate::{RunOptions, flag_enabled};
 
 const PAGE_SIZE: usize = 200;
@@ -160,18 +162,48 @@ pub(crate) struct RuntimeApp {
     search_input: Option<Entity<InputState>>,
     search_sub: Option<Subscription>,
     error: Option<String>,
+    reload_error: Option<String>,
     notice: Option<String>,
+    schema_notice: Option<String>,
     delete_arm: DeleteArm,
     watcher: Option<ScreenWatcher>,
+    schema_watcher: Option<SchemaWatcher>,
     watch_task: Option<Task<()>>,
     started: Instant,
     first_frame_logged: bool,
     trace: bool,
+    pending_action: PendingAction,
 }
 
 fn non_empty(value: &str) -> Option<String> {
     let trimmed = value.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Updates the reload error and notice without touching user-facing app errors.
+/// Timed retries must not erase validation, save, or action feedback.
+fn apply_reload_failure(
+    reload_error: &mut Option<String>,
+    notice: &mut Option<String>,
+    error: String,
+    action: FailureAction,
+) -> bool {
+    match action {
+        FailureAction::Defer => false,
+        FailureAction::Show => {
+            *reload_error = Some(error);
+            *notice = None;
+            true
+        }
+        FailureAction::Keep => {
+            if reload_error.as_deref() != Some(error.as_str()) {
+                *reload_error = Some(error);
+                true
+            } else {
+                false
+            }
+        }
+    }
 }
 
 fn table_columns(resource: &Resource, screen: &ScreenDoc) -> Vec<railui_core::Field> {
@@ -240,6 +272,7 @@ impl RuntimeApp {
         let watcher = options
             .watch
             .then(|| ScreenWatcher::new(project_dir.join("screens")));
+        let schema_watcher = options.watch.then(|| SchemaWatcher::new(&project_dir));
         let trace = flag_enabled("RAILUI_TRACE");
         let mut app = Self {
             project_dir,
@@ -257,13 +290,17 @@ impl RuntimeApp {
             search_input: None,
             search_sub: None,
             error: None,
+            reload_error: None,
             notice: None,
+            schema_notice: None,
             delete_arm: DeleteArm::new(),
             watcher,
+            schema_watcher,
             watch_task: None,
             started,
             first_frame_logged: false,
             trace,
+            pending_action: PendingAction::default(),
         };
 
         if let Some(screen_id) = options.start_screen {
@@ -276,27 +313,56 @@ impl RuntimeApp {
 
         if app.watcher.is_some() {
             let task: Task<()> = cx.spawn_in(window, async move |this, cx| {
+                let mut flow = ReloadFlow::new();
                 loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(100))
-                        .await;
+                    cx.background_executor().timer(WATCH_POLL_INTERVAL).await;
                     let alive = this
                         .update_in(cx, |app: &mut RuntimeApp, window, cx| {
+                            let schema_changed = app
+                                .schema_watcher
+                                .as_mut()
+                                .map(|watcher| watcher.poll())
+                                .unwrap_or(false);
+                            if schema_changed {
+                                app.schema_notice = Some(
+                                    "schema.json changed. Restart the app to apply schema changes."
+                                        .to_string(),
+                                );
+                                if app.trace {
+                                    eprintln!(
+                                        "railui: schema.json changed; restart to apply changes"
+                                    );
+                                }
+                                cx.notify();
+                            }
+
+                            let now = Instant::now();
                             let changed = app
                                 .watcher
                                 .as_mut()
                                 .map(|watcher| watcher.poll().is_some())
                                 .unwrap_or(false);
-                            if changed {
-                                let reload_started = Instant::now();
-                                app.reload_screens(window, cx);
-                                if app.trace {
-                                    eprintln!(
-                                        "railui: screen reload attempt took {} ms ({} ms after launch)",
-                                        reload_started.elapsed().as_millis(),
-                                        app.started.elapsed().as_millis()
-                                    );
+                            let Some(attempt) = flow.should_attempt(changed, now) else {
+                                return;
+                            };
+                            let reload_started = Instant::now();
+                            match app.load_reload_screens() {
+                                Ok(screens) => {
+                                    let reload_ms = reload_started.elapsed().as_millis();
+                                    flow.on_success();
+                                    app.apply_reload_screens(screens, reload_ms, window, cx);
                                 }
+                                Err(error) => {
+                                    let action = flow.on_failure(attempt);
+                                    app.handle_reload_error(error, action, cx);
+                                }
+                            }
+                            if app.trace {
+                                eprintln!(
+                                    "railui: screen reload attempt took {} ms ({} ms after launch)",
+                                    reload_started.elapsed().as_millis(),
+                                    app.started.elapsed().as_millis()
+                                );
                             }
                         })
                         .is_ok();
@@ -333,6 +399,7 @@ impl RuntimeApp {
             self.list = ListState::new();
             self.error = None;
             self.notice = None;
+            self.pending_action.cancel();
             cx.notify();
         }
     }
@@ -437,6 +504,7 @@ impl RuntimeApp {
         self.list = ListState::new();
         self.error = None;
         self.notice = None;
+        self.pending_action.cancel();
 
         if has_screen {
             self.sync_list_search_input(window, cx);
@@ -471,6 +539,7 @@ impl RuntimeApp {
         self.delete_arm.reset();
         self.error = None;
         self.notice = None;
+        self.pending_action.cancel();
         cx.notify();
     }
 
@@ -520,6 +589,7 @@ impl RuntimeApp {
         self.delete_arm.reset();
         self.error = None;
         self.notice = None;
+        self.pending_action.cancel();
         cx.notify();
     }
 
@@ -684,28 +754,15 @@ impl RuntimeApp {
         }
     }
 
-    fn run_custom_action(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(handler) = self.actions.get(name) else {
-            self.error = Some(format!("Unknown action: {name}"));
-            self.notice = None;
-            cx.notify();
-            return;
-        };
-        let (resource_name, record_id) = match &self.route {
-            Route::List { resource } | Route::New { resource } => (Some(resource.clone()), None),
-            Route::Edit { resource, id } => (Some(resource.clone()), Some(*id)),
-        };
-        let result = {
-            let context = ActionContext {
-                project_dir: &self.project_dir,
-                schema: &self.schema,
-                resource_name: resource_name.as_deref(),
-                record_id,
-            };
-            handler(&context)
-        };
+    fn finish_custom_action(
+        &mut self,
+        result: Result<ActionOutcome, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match result {
             Ok(ActionOutcome::Stay) => {
+                self.notice = None;
                 cx.notify();
             }
             Ok(ActionOutcome::Refresh) => self.on_action("refresh", window, cx),
@@ -729,7 +786,60 @@ impl RuntimeApp {
         }
     }
 
+    fn run_custom_action(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (resource_name, record_id) = match &self.route {
+            Route::List { resource } | Route::New { resource } => (Some(resource.clone()), None),
+            Route::Edit { resource, id } => (Some(resource.clone()), Some(*id)),
+        };
+        match self.actions.resolve(name) {
+            Some(ActionEntry::Sync(handler)) => {
+                let result = {
+                    let context = ActionContext {
+                        project_dir: &self.project_dir,
+                        schema: &self.schema,
+                        resource_name: resource_name.as_deref(),
+                        record_id,
+                    };
+                    handler(&context)
+                };
+                self.finish_custom_action(result, window, cx);
+            }
+            Some(ActionEntry::Async(handler)) => {
+                let serial = self.pending_action.begin();
+                let task = ActionTask {
+                    project_dir: self.project_dir.clone(),
+                    schema: self.schema.clone(),
+                    resource_name,
+                    record_id,
+                };
+                self.error = None;
+                self.notice = Some(format!("Running {name}..."));
+                cx.notify();
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { handler(task).await })
+                        .await;
+                    this.update_in(cx, |app: &mut RuntimeApp, window, cx| {
+                        if !app.pending_action.accept(serial) {
+                            return;
+                        }
+                        app.finish_custom_action(result, window, cx);
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            None => {
+                self.error = Some(format!("Unknown action: {name}"));
+                self.notice = None;
+                cx.notify();
+            }
+        }
+    }
+
     fn on_action(&mut self, action: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_action.cancel();
         if action != "delete_record" {
             self.delete_arm.reset();
             self.error = None;
@@ -755,42 +865,56 @@ impl RuntimeApp {
         }
     }
 
-    fn reload_screens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match load_all_screens(&self.project_dir, &self.schema) {
-            Ok(screens) => {
-                self.screens = screens
-                    .into_iter()
-                    .map(|screen| (screen.id.clone(), screen))
-                    .collect();
-                if self.current_screen().is_none() {
-                    if let Some(first) = self.schema.resources.first().map(|r| r.name.clone()) {
-                        self.open_list(&first, window, cx);
-                    } else {
-                        self.route = Route::List {
-                            resource: String::new(),
-                        };
-                        self.form = None;
-                        self.search_input = None;
-                        self.search_sub = None;
-                    }
-                } else if matches!(self.route, Route::List { .. }) {
-                    self.sync_list_search_input(window, cx);
-                }
-                self.notice = Some("Screens reloaded".to_string());
-                self.error = None;
-                cx.notify();
+    fn load_reload_screens(&self) -> Result<Vec<ScreenDoc>, String> {
+        load_all_screens(&self.project_dir, &self.schema).map_err(|errors| {
+            errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    }
+
+    fn apply_reload_screens(
+        &mut self,
+        screens: Vec<ScreenDoc>,
+        reload_ms: u128,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.screens = screens
+            .into_iter()
+            .map(|screen| (screen.id.clone(), screen))
+            .collect();
+        if self.current_screen().is_none() {
+            if let Some(first) = self.schema.resources.first().map(|r| r.name.clone()) {
+                self.open_list(&first, window, cx);
+            } else {
+                self.route = Route::List {
+                    resource: String::new(),
+                };
+                self.form = None;
+                self.search_input = None;
+                self.search_sub = None;
             }
-            Err(errors) => {
-                self.error = Some(
-                    errors
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                );
-                self.notice = None;
-                cx.notify();
-            }
+        } else if matches!(self.route, Route::List { .. }) {
+            self.sync_list_search_input(window, cx);
+        }
+        self.pending_action.cancel();
+        self.reload_error = None;
+        self.notice = Some(reload_notice(reload_ms));
+        self.error = None;
+        cx.notify();
+    }
+
+    fn handle_reload_error(
+        &mut self,
+        error: String,
+        action: FailureAction,
+        cx: &mut Context<Self>,
+    ) {
+        if apply_reload_failure(&mut self.reload_error, &mut self.notice, error, action) {
+            cx.notify();
         }
     }
 
@@ -1007,13 +1131,30 @@ impl RuntimeApp {
         } else {
             theme.muted
         };
-        let mut wrapper = div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .px_1()
-            .child(div().text_xs().text_color(rgb(label_color)).child(label));
+        let label_text = match error.clone() {
+            Some(message) => {
+                // Field boxes are short on the grid; show the error in the label
+                // row so it stays visible instead of being clipped below the input.
+                if message
+                    .to_ascii_lowercase()
+                    .starts_with(&label.to_ascii_lowercase())
+                {
+                    message
+                } else {
+                    format!("{label} — {message}")
+                }
+            }
+            None => label,
+        };
+        let mut wrapper = div().size_full().flex().flex_col().gap_1().px_1().child(
+            div()
+                .w_full()
+                .min_w(px(0.))
+                .text_xs()
+                .text_color(rgb(label_color))
+                .text_ellipsis()
+                .child(label_text),
+        );
 
         match field.ty {
             railui_core::FieldType::Boolean => {
@@ -1088,9 +1229,6 @@ impl RuntimeApp {
             }
         }
 
-        if let Some(error) = error {
-            wrapper = wrapper.child(div().text_xs().text_color(rgb(theme.danger)).child(error));
-        }
         wrapper.into_any_element()
     }
 
@@ -1263,6 +1401,10 @@ impl RuntimeApp {
     }
 }
 
+fn reload_notice(reload_ms: u128) -> String {
+    format!("Screens reloaded in {reload_ms} ms")
+}
+
 fn muted_box(message: &str, theme: Theme) -> AnyElement {
     div()
         .size_full()
@@ -1320,7 +1462,7 @@ impl Render for RuntimeApp {
                     .child(div().text_xl().font_weight(FontWeight::BOLD).child(title)),
             );
 
-        if let Some(error) = self.error.clone() {
+        if let Some(error) = self.error.clone().or_else(|| self.reload_error.clone()) {
             content = content.child(
                 div()
                     .px_4()
@@ -1330,6 +1472,15 @@ impl Render for RuntimeApp {
             );
         }
         if let Some(notice) = self.notice.clone() {
+            content = content.child(
+                div()
+                    .px_4()
+                    .pt_3()
+                    .flex_shrink_0()
+                    .child(notice_banner(notice, theme)),
+            );
+        }
+        if let Some(notice) = self.schema_notice.clone() {
             content = content.child(
                 div()
                     .px_4()
@@ -1384,5 +1535,63 @@ impl Render for RuntimeApp {
             .text_color(rgb(theme.text))
             .child(sidebar)
             .child(content)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reload_failure_actions_preserve_user_feedback() {
+        let mut reload_error: Option<String> = None;
+        let mut notice = Some("Saved".to_string());
+
+        // A deferred failure leaves an existing notice alone.
+        assert!(!apply_reload_failure(
+            &mut reload_error,
+            &mut notice,
+            "bad json".to_string(),
+            FailureAction::Defer
+        ));
+        assert_eq!(reload_error, None);
+        assert_eq!(notice.as_deref(), Some("Saved"));
+
+        // Showing the settled error clears an old notice.
+        assert!(apply_reload_failure(
+            &mut reload_error,
+            &mut notice,
+            "bad json".to_string(),
+            FailureAction::Show
+        ));
+        assert_eq!(reload_error.as_deref(), Some("bad json"));
+        assert_eq!(notice, None);
+
+        // A user notice set after the banner shows stays when a retry fails.
+        notice = Some("Saved".to_string());
+        assert!(!apply_reload_failure(
+            &mut reload_error,
+            &mut notice,
+            "bad json".to_string(),
+            FailureAction::Keep
+        ));
+        assert_eq!(reload_error.as_deref(), Some("bad json"));
+        assert_eq!(notice.as_deref(), Some("Saved"));
+
+        // Changed reload error text updates only the reload error.
+        assert!(apply_reload_failure(
+            &mut reload_error,
+            &mut notice,
+            "different json error".to_string(),
+            FailureAction::Keep
+        ));
+        assert_eq!(reload_error.as_deref(), Some("different json error"));
+        assert_eq!(notice.as_deref(), Some("Saved"));
+    }
+
+    #[test]
+    fn reload_notice_reports_elapsed_milliseconds() {
+        assert_eq!(reload_notice(0), "Screens reloaded in 0 ms");
+        assert_eq!(reload_notice(17), "Screens reloaded in 17 ms");
     }
 }

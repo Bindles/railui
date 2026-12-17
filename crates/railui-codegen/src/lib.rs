@@ -10,9 +10,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use railui_core::{
-    Field, FieldType, Grid, Node, NodeBody, Rect, Resource, Schema, ScreenDoc, ScreenKind,
-    ValidationError, humanize, load_schema, pretty_json, resource_name_to_table, save_schema,
-    validate_schema, validate_screen, write_atomic,
+    DEFAULT_SEARCH_WEIGHT, Field, FieldType, Grid, Node, NodeBody, Rect, Resource, Schema,
+    ScreenDoc, ScreenKind, ValidationError, humanize, load_schema, pretty_json,
+    resource_name_to_table, save_schema, validate_schema, validate_screen, write_atomic,
 };
 use serde_json::Value;
 
@@ -75,6 +75,7 @@ pub struct NewProjectOptions {
     pub name: String,
     pub dir: PathBuf,
     pub framework_root: PathBuf,
+    pub self_contained: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -106,6 +107,36 @@ fn toml_escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+const VENDORED_CRATES: [&str; 4] = ["railui-core", "railui-data", "railui-ui", "railui-runtime"];
+
+fn copy_dir_skipping_target(
+    src: &Path,
+    dst: &Path,
+    copied: &mut Vec<PathBuf>,
+) -> Result<(), CodegenError> {
+    fs::create_dir_all(dst).map_err(|e| io_err(dst, e))?;
+    let mut entries: Vec<_> = fs::read_dir(src)
+        .map_err(|e| io_err(src, e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| io_err(src, e))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        let metadata = fs::metadata(&path).map_err(|e| io_err(&path, e))?;
+        if metadata.is_dir() {
+            if entry.file_name().to_str() == Some("target") {
+                continue;
+            }
+            copy_dir_skipping_target(&path, &target, copied)?;
+        } else if metadata.is_file() {
+            fs::copy(&path, &target).map_err(|e| io_err(&target, e))?;
+            copied.push(target);
+        }
+    }
+    Ok(())
+}
+
 /// Create a new railui project directory. The target must not exist or must be empty.
 pub fn scaffold_project(opts: &NewProjectOptions) -> Result<GenerateReport, CodegenError> {
     if !valid_package_name(&opts.name) {
@@ -128,26 +159,71 @@ pub fn scaffold_project(opts: &NewProjectOptions) -> Result<GenerateReport, Code
         }
     }
 
+    if opts.self_contained {
+        for crate_name in VENDORED_CRATES {
+            let source = opts.framework_root.join("crates").join(crate_name);
+            if !source.is_dir() {
+                return Err(CodegenError::Io {
+                    path: source,
+                    message: format!("framework crate `{crate_name}` not found for --vendor"),
+                });
+            }
+        }
+    }
+
     let mut report = GenerateReport::default();
     let root = &opts.dir;
     fs::create_dir_all(root).map_err(|e| io_err(root, e))?;
 
-    let runtime_path = opts
-        .framework_root
-        .join("crates")
-        .join("railui-runtime")
-        .display()
-        .to_string();
+    let runtime_path = if opts.self_contained {
+        "vendor/railui/crates/railui-runtime".to_string()
+    } else {
+        opts.framework_root
+            .join("crates")
+            .join("railui-runtime")
+            .display()
+            .to_string()
+    };
     let cargo_toml = format!(
         "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nserde = {{ version = \"1\", features = [\"derive\"] }}\nserde_json = \"1\"\nrailui-runtime = {{ path = \"{}\" }}\n",
         toml_escape(&opts.name),
         toml_escape(&runtime_path),
     );
 
-    let main_rs = "mod actions;\nmod generated;\n\nfn main() {\n    let mut registry = railui_runtime::ActionRegistry::new();\n    actions::register(&mut registry);\n    railui_runtime::run_project(env!(\"CARGO_MANIFEST_DIR\"), registry);\n}\n";
+    let main_rs = "mod actions;\nmod generated;\n\nfn main() {\n    let mut registry = railui_runtime::ActionRegistry::new();\n    actions::register(&mut registry);\n    railui_runtime::run_project_default(registry);\n}\n";
 
-    let actions_rs = "use railui_runtime::ActionRegistry;\n\n/// Register custom actions here. Built-in actions (new_record, save_record,\n/// delete_record, back, refresh) are provided by the runtime.\npub fn register(_registry: &mut ActionRegistry) {\n    // Example:\n    // _registry.register(\"posts.hello\", |ctx| {\n    //     Ok(railui_runtime::ActionOutcome::Message(format!(\n    //         \"resource={:?}\",\n    //         ctx.resource_name\n    //     )))\n    // });\n}\n";
+    let actions_rs = r#"use railui_runtime::ActionRegistry;
 
+/// Register custom actions here. Built-in actions (new_record, save_record,
+/// delete_record, back, refresh) are provided by the runtime.
+pub fn register(_registry: &mut ActionRegistry) {
+    // Sync action example (runs on the UI thread; keep it short):
+    // _registry.register("posts.hello", |ctx| {
+    //     Ok(railui_runtime::ActionOutcome::Message(format!(
+    //         "resource={:?}",
+    //         ctx.resource_name
+    //     )))
+    // });
+
+    // Async action example (runs off the UI thread and can open the database):
+    // _registry.register_async("posts.count", |task| async move {
+    //     let repo = task.open_repository().map_err(|err| err.to_string())?;
+    //     let result = repo
+    //         .list("Post", &railui_runtime::ListQuery::default())
+    //         .map_err(|err| err.to_string())?;
+    //     Ok(railui_runtime::ActionOutcome::Message(format!(
+    //         "{} posts",
+    //         result.total
+    //     )))
+    // });
+}
+"#;
+
+    let framework_section = if opts.self_contained {
+        "The framework crates (`railui-core`, `railui-data`, `railui-ui`, `railui-runtime`) are vendored under `vendor/railui/crates`, so this project can build outside the railui source checkout. Cargo still resolves the framework's crates.io dependencies, such as GPUI, through the local Cargo cache or network."
+    } else {
+        "Version 1.0 uses a path dependency on the railui source checkout recorded in `Cargo.toml`, so keep that checkout available when you build."
+    };
     let readme = format!(
         r#"# {name}
 
@@ -173,26 +249,35 @@ screen builder. `railui build --release` writes the app binary to
 - `src/actions.rs` - custom Rust actions registered at startup.
 - `src/generated/` - generated Rust models.
 
+## Project folder at runtime
+
+The app resolves its project folder at startup. It uses `RAILUI_PROJECT_DIR`
+when set, then checks the current directory and its ancestors, then the binary
+directory and its ancestors, looking for `schema.json`. Keep `schema.json`,
+`screens/`, `migrations/`, and `railui.db` together; a copied binary alone is
+not a standalone app.
+
 ## Live screen reload
 
 The running app watches `screens/*.json` by content hash and reloads valid
 edits without a restart, including same-size rewrites. An invalid edit keeps
-the last good screens and shows an error banner.
+the last good screens; a short settling window avoids error flashes from
+quick two-step saves, and a file that stays broken shows an error banner while
+the runtime retries about every 500 ms until it is fixed.
 
 `schema.json`, migrations, Rust code, and `Cargo.toml` changes need a restart.
 Rust hot swap is a roadmap candidate, not part of railui 1.0.
 
 ## Framework
 
-Built with railui 1.0 (Linux/Wayland, GPUI 0.3.0, local SQLite). Version 1.0
-uses a path dependency on the railui source checkout, so keep that checkout
-available when you build.
+Built with railui 1.0 (Linux/Wayland, GPUI 0.3.0, local SQLite). {framework_section}
 
 - Framework and releases: https://github.com/Bindles/railui
 - Quick start: https://github.com/Bindles/railui/blob/main/docs/quickstart.md
 - Hot reload: https://github.com/Bindles/railui/blob/main/docs/hot-reload.md
 "#,
-        name = opts.name
+        name = opts.name,
+        framework_section = framework_section
     );
 
     let schema_json = Schema::empty()
@@ -220,6 +305,20 @@ available when you build.
         write_atomic(&path, contents.as_bytes()).map_err(|e| io_err(&path, e))?;
         report.created.push(path);
     }
+
+    if opts.self_contained {
+        let vendor_root = root.join("vendor/railui/crates");
+        for crate_name in VENDORED_CRATES {
+            let source = opts.framework_root.join("crates").join(crate_name);
+            let dest = vendor_root.join(crate_name);
+            let mut copied = Vec::new();
+            if let Err(err) = copy_dir_skipping_target(&source, &dest, &mut copied) {
+                let _ = fs::remove_dir_all(root);
+                return Err(err);
+            }
+            report.created.extend(copied);
+        }
+    }
     Ok(report)
 }
 
@@ -231,7 +330,7 @@ fn spec_error(index: usize, message: impl Into<String>) -> ValidationError {
     )
 }
 
-fn parse_field_spec(spec: &str, index: usize) -> Result<Field, ValidationError> {
+fn parse_field_spec(spec: &str, index: usize) -> Result<(Field, bool), ValidationError> {
     let (name, rest) = spec.split_once(':').ok_or_else(|| {
         spec_error(
             index,
@@ -260,11 +359,13 @@ fn parse_field_spec(spec: &str, index: usize) -> Result<Field, ValidationError> 
         unique: false,
         searchable: false,
         in_list: ty.default_in_list(),
+        search_weight: DEFAULT_SEARCH_WEIGHT,
         label: None,
         default: None,
     };
 
     let mut seen: BTreeSet<&'static str> = BTreeSet::new();
+    let mut weight_explicit = false;
     let mut rest_mods = mods;
     while !rest_mods.is_empty() {
         if let Some(json) = rest_mods.strip_prefix("default=") {
@@ -279,6 +380,36 @@ fn parse_field_spec(spec: &str, index: usize) -> Result<Field, ValidationError> 
             })?;
             field.default = (!value.is_null()).then_some(value);
             break;
+        }
+        if let Some(after) = rest_mods.strip_prefix("weight=") {
+            if !seen.insert("weight") {
+                return Err(spec_error(index, "duplicate modifier `weight`"));
+            }
+            let (number, next) = match after.split_once(':') {
+                Some((number, next)) => (number, Some(next)),
+                None => (after, None),
+            };
+            let value: f64 = number.trim().parse().map_err(|_| {
+                spec_error(
+                    index,
+                    format!(
+                        "`weight={number}` is not a number (use a positive value, e.g. weight=4)"
+                    ),
+                )
+            })?;
+            if !value.is_finite() || value <= 0.0 {
+                return Err(spec_error(
+                    index,
+                    "weight must be a finite number greater than 0",
+                ));
+            }
+            field.search_weight = value;
+            weight_explicit = true;
+            match next {
+                Some(next) => rest_mods = next,
+                None => break,
+            }
+            continue;
         }
         let (token, next) = match rest_mods.split_once(':') {
             Some((token, next)) => (token, Some(next)),
@@ -325,7 +456,7 @@ fn parse_field_spec(spec: &str, index: usize) -> Result<Field, ValidationError> 
                 return Err(spec_error(
                     index,
                     format!(
-                        "unknown modifier `{other}`; use required, unique, searchable, in_list, no_list, or default=<json>"
+                        "unknown modifier `{other}`; use required, unique, searchable, in_list, no_list, weight=<number>, or default=<json>"
                     ),
                 ));
             }
@@ -335,11 +466,12 @@ fn parse_field_spec(spec: &str, index: usize) -> Result<Field, ValidationError> 
             None => break,
         }
     }
-    Ok(field)
+    Ok((field, weight_explicit))
 }
 
-/// Parse `<name>:<type>[:required][:unique][:searchable][:in_list|:no_list][:default=<json>]`.
-pub fn parse_field_specs(specs: &[String]) -> Result<Vec<Field>, Vec<ValidationError>> {
+fn parse_field_specs_with_weights(
+    specs: &[String],
+) -> Result<(Vec<Field>, BTreeSet<String>), Vec<ValidationError>> {
     if specs.is_empty() {
         return Err(vec![ValidationError::new(
             "RAILUI_FIELDS_EMPTY",
@@ -348,10 +480,16 @@ pub fn parse_field_specs(specs: &[String]) -> Result<Vec<Field>, Vec<ValidationE
         )]);
     }
     let mut fields = Vec::new();
+    let mut explicit_weights = BTreeSet::new();
     let mut errors = Vec::new();
     for (index, spec) in specs.iter().enumerate() {
         match parse_field_spec(spec, index) {
-            Ok(field) => fields.push(field),
+            Ok((field, weight_explicit)) => {
+                if weight_explicit {
+                    explicit_weights.insert(field.name.clone());
+                }
+                fields.push(field);
+            }
             Err(err) => errors.push(err),
         }
     }
@@ -367,7 +505,12 @@ pub fn parse_field_specs(specs: &[String]) -> Result<Vec<Field>, Vec<ValidationE
         }],
     };
     validate_schema(&probe)?;
-    Ok(fields)
+    Ok((fields, explicit_weights))
+}
+
+/// Parse `<name>:<type>[:required][:unique][:searchable][:in_list|:no_list][:weight=<n>][:default=<json>]`.
+pub fn parse_field_specs(specs: &[String]) -> Result<Vec<Field>, Vec<ValidationError>> {
+    Ok(parse_field_specs_with_weights(specs)?.0)
 }
 
 fn rust_field_type(field: &Field) -> String {
@@ -588,6 +731,23 @@ fn sql_literal(field: &Field, value: &Value) -> String {
     }
 }
 
+fn column_definition(field: &Field) -> String {
+    let mut line = format!("\"{}\" {}", field.name, field.ty.sql_type());
+    if field.required {
+        line.push_str(" NOT NULL");
+    }
+    if let Some(default) = &field.default {
+        line.push_str(&format!(" DEFAULT {}", sql_literal(field, default)));
+    }
+    if field.ty == FieldType::Boolean {
+        line.push_str(&format!(
+            " CHECK (\"{0}\" IS NULL OR \"{0}\" IN (0,1))",
+            field.name
+        ));
+    }
+    line
+}
+
 /// Render the SQL migration file for a new resource: table, unique indexes, and FTS5.
 pub fn render_migration(resource: &Resource) -> String {
     let table = &resource.table;
@@ -595,20 +755,8 @@ pub fn render_migration(resource: &Resource) -> String {
     out.push_str(&format!("CREATE TABLE \"{table}\" (\n"));
     out.push_str("  \"id\" INTEGER PRIMARY KEY AUTOINCREMENT,\n");
     for field in &resource.fields {
-        let mut line = format!("  \"{}\" {}", field.name, field.ty.sql_type());
-        if field.required {
-            line.push_str(" NOT NULL");
-        }
-        if let Some(default) = &field.default {
-            line.push_str(&format!(" DEFAULT {}", sql_literal(field, default)));
-        }
-        if field.ty == FieldType::Boolean {
-            line.push_str(&format!(
-                " CHECK (\"{0}\" IS NULL OR \"{0}\" IN (0,1))",
-                field.name
-            ));
-        }
-        out.push_str(&line);
+        out.push_str("  ");
+        out.push_str(&column_definition(field));
         out.push_str(",\n");
     }
     out.push_str(
@@ -624,42 +772,15 @@ pub fn render_migration(resource: &Resource) -> String {
         ));
     }
 
-    let searchable: Vec<&Field> = resource.searchable_fields();
-    if !searchable.is_empty() {
-        let quoted_cols = searchable
-            .iter()
-            .map(|f| format!("\"{}\"", f.name))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let new_cols = searchable
-            .iter()
-            .map(|f| format!("new.\"{}\"", f.name))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let old_cols = searchable
-            .iter()
-            .map(|f| format!("old.\"{}\"", f.name))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let fts = format!("railui_fts_{table}");
-
-        out.push_str(&format!(
-            "\n-- Search index for searchable fields.\nCREATE VIRTUAL TABLE \"{fts}\" USING fts5(\n  {quoted_cols},\n  content='{table}', content_rowid='id',\n  tokenize='unicode61 remove_diacritics 2'\n);\n"
-        ));
-        out.push_str(&format!(
-            "\nCREATE TRIGGER \"railui_ai_{table}\" AFTER INSERT ON \"{table}\" BEGIN\n  INSERT INTO \"{fts}\"(rowid, {quoted_cols}) VALUES (new.\"id\", {new_cols});\nEND;\n"
-        ));
-        out.push_str(&format!(
-            "\nCREATE TRIGGER \"railui_ad_{table}\" AFTER DELETE ON \"{table}\" BEGIN\n  INSERT INTO \"{fts}\"(\"{fts}\", rowid, {quoted_cols})\n  VALUES ('delete', old.\"id\", {old_cols});\nEND;\n"
-        ));
-        out.push_str(&format!(
-            "\nCREATE TRIGGER \"railui_au_{table}\" AFTER UPDATE ON \"{table}\" BEGIN\n  INSERT INTO \"{fts}\"(\"{fts}\", rowid, {quoted_cols})\n  VALUES ('delete', old.\"id\", {old_cols});\n  INSERT INTO \"{fts}\"(rowid, {quoted_cols}) VALUES (new.\"id\", {new_cols});\nEND;\n"
-        ));
-    }
+    out.push_str(&render_fts_objects(resource, false));
     out
 }
 
-fn next_migration_path(project_dir: &Path, table: &str) -> Result<PathBuf, CodegenError> {
+fn next_migration_path(
+    project_dir: &Path,
+    verb: &str,
+    table: &str,
+) -> Result<PathBuf, CodegenError> {
     let dir = project_dir.join("migrations");
     fs::create_dir_all(&dir).map_err(|e| io_err(&dir, e))?;
     let mut max = 0u32;
@@ -681,7 +802,7 @@ fn next_migration_path(project_dir: &Path, table: &str) -> Result<PathBuf, Codeg
     }
     let mut next = max + 1;
     loop {
-        let path = dir.join(format!("{next:04}_create_{table}.sql"));
+        let path = dir.join(format!("{next:04}_{verb}_{table}.sql"));
         if !path.exists() {
             return Ok(path);
         }
@@ -700,7 +821,10 @@ pub fn generate_resource(
         early.push(ValidationError::new(
             "RAILUI_RESOURCE_EXISTS",
             "schema.json.resources",
-            format!("resource `{}` already exists", resource.name),
+            format!(
+                "resource `{}` already exists (use `railui generate resource ... --alter` to add fields to it)",
+                resource.name
+            ),
         ));
     }
     if schema.resources.iter().any(|r| r.table == resource.table) {
@@ -725,7 +849,7 @@ pub fn generate_resource(
     }
 
     let mut report = GenerateReport::default();
-    let migration_path = next_migration_path(project_dir, &resource.table)?;
+    let migration_path = next_migration_path(project_dir, "create", &resource.table)?;
     let sql = render_migration(&resource);
     write_atomic(&migration_path, sql.as_bytes()).map_err(|e| io_err(&migration_path, e))?;
     report.created.push(migration_path);
@@ -763,6 +887,291 @@ pub fn generate_resource(
     Ok(report)
 }
 
+#[derive(Debug, Default)]
+struct AlterPlan {
+    added: Vec<Field>,
+    unique_added: Vec<Field>,
+    unique_removed: Vec<String>,
+    search_changed: bool,
+    searchable_removed: bool,
+}
+
+impl AlterPlan {
+    fn has_db_changes(&self) -> bool {
+        !self.added.is_empty()
+            || !self.unique_added.is_empty()
+            || !self.unique_removed.is_empty()
+            || self.search_changed
+    }
+}
+
+fn storage_same(a: &Field, b: &Field) -> bool {
+    a.ty == b.ty && a.required == b.required && a.default == b.default
+}
+
+fn plan_alter(existing: &Resource, updated: &Resource) -> Result<AlterPlan, Vec<ValidationError>> {
+    let path_base = format!("schema.json.resources.{}.fields", updated.name);
+    let mut errors = Vec::new();
+    let mut plan = AlterPlan::default();
+
+    for old in &existing.fields {
+        match updated.field(&old.name) {
+            None => errors.push(ValidationError::new(
+                "RAILUI_ALTER_DROP_FIELD",
+                format!("{path_base}.{}", old.name),
+                format!(
+                    "removing field `{}` is not generated; write a hand-written table-rebuild migration and update screens that reference it",
+                    old.name
+                ),
+            )),
+            Some(new) => {
+                if !storage_same(old, new) {
+                    errors.push(ValidationError::new(
+                        "RAILUI_ALTER_UNSUPPORTED_FIELD",
+                        format!("{path_base}.{}", old.name),
+                        format!(
+                            "changing type, required, or default on existing field `{}` needs a hand-written table-rebuild migration; new fields, label/in_list, unique, and searchable changes are generated",
+                            old.name
+                        ),
+                    ));
+                }
+                if old.unique && !new.unique {
+                    plan.unique_removed.push(old.name.clone());
+                } else if !old.unique && new.unique {
+                    plan.unique_added.push(new.clone());
+                }
+            }
+        }
+    }
+
+    for new in &updated.fields {
+        if existing.field(&new.name).is_some() {
+            continue;
+        }
+        if new.required && new.default.is_none() {
+            errors.push(ValidationError::new(
+                "RAILUI_ALTER_REQUIRED_DEFAULT",
+                format!("{path_base}.{}", new.name),
+                format!(
+                    "new required field `{}` needs a default value for ALTER TABLE ADD COLUMN (for example :default=\"\") or must be optional",
+                    new.name
+                ),
+            ));
+        }
+        if new.unique && new.default.as_ref().is_some_and(|value| !value.is_null()) {
+            errors.push(ValidationError::new(
+                "RAILUI_ALTER_UNIQUE_DEFAULT",
+                format!("{path_base}.{}", new.name),
+                format!(
+                    "new unique field `{}` cannot use a non-null default on an existing table because every existing row would get the same value; make it optional without a default and fill unique values before adding the index",
+                    new.name
+                ),
+            ));
+        }
+        if new.unique {
+            plan.unique_added.push(new.clone());
+        }
+        plan.added.push(new.clone());
+    }
+
+    let old_search: Vec<&str> = existing
+        .searchable_fields()
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    let new_search: Vec<&str> = updated
+        .searchable_fields()
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    plan.search_changed = old_search != new_search;
+    plan.searchable_removed = !old_search.is_empty() && new_search.is_empty();
+
+    if errors.is_empty() {
+        Ok(plan)
+    } else {
+        Err(errors)
+    }
+}
+
+fn render_fts_objects(resource: &Resource, rebuild: bool) -> String {
+    let table = &resource.table;
+    let searchable: Vec<&Field> = resource.searchable_fields();
+    if searchable.is_empty() {
+        return String::new();
+    }
+    let quoted_cols = searchable
+        .iter()
+        .map(|f| format!("\"{}\"", f.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let new_cols = searchable
+        .iter()
+        .map(|f| format!("new.\"{}\"", f.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let old_cols = searchable
+        .iter()
+        .map(|f| format!("old.\"{}\"", f.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let fts = format!("railui_fts_{table}");
+    let cjk = format!("railui_fts_{table}_cjk");
+    let mut out = String::new();
+    out.push_str(&format!(
+        "\n-- Search index for searchable fields.\nCREATE VIRTUAL TABLE \"{fts}\" USING fts5(\n  {quoted_cols},\n  content='{table}', content_rowid='id',\n  tokenize='unicode61 remove_diacritics 2'\n);\n"
+    ));
+    out.push_str(&format!(
+        "\n-- CJK/substring search index. Trigram tokens match 3+ character substrings.\nCREATE VIRTUAL TABLE \"{cjk}\" USING fts5(\n  {quoted_cols},\n  content='{table}', content_rowid='id',\n  tokenize='trigram remove_diacritics 2'\n);\n"
+    ));
+    out.push_str(&format!(
+        "\nCREATE TRIGGER \"railui_ai_{table}\" AFTER INSERT ON \"{table}\" BEGIN\n  INSERT INTO \"{fts}\"(rowid, {quoted_cols}) VALUES (new.\"id\", {new_cols});\n  INSERT INTO \"{cjk}\"(rowid, {quoted_cols}) VALUES (new.\"id\", {new_cols});\nEND;\n"
+    ));
+    out.push_str(&format!(
+        "\nCREATE TRIGGER \"railui_ad_{table}\" AFTER DELETE ON \"{table}\" BEGIN\n  INSERT INTO \"{fts}\"(\"{fts}\", rowid, {quoted_cols})\n  VALUES ('delete', old.\"id\", {old_cols});\n  INSERT INTO \"{cjk}\"(\"{cjk}\", rowid, {quoted_cols})\n  VALUES ('delete', old.\"id\", {old_cols});\nEND;\n"
+    ));
+    out.push_str(&format!(
+        "\nCREATE TRIGGER \"railui_au_{table}\" AFTER UPDATE ON \"{table}\" BEGIN\n  INSERT INTO \"{fts}\"(\"{fts}\", rowid, {quoted_cols})\n  VALUES ('delete', old.\"id\", {old_cols});\n  INSERT INTO \"{fts}\"(rowid, {quoted_cols}) VALUES (new.\"id\", {new_cols});\n  INSERT INTO \"{cjk}\"(\"{cjk}\", rowid, {quoted_cols})\n  VALUES ('delete', old.\"id\", {old_cols});\n  INSERT INTO \"{cjk}\"(rowid, {quoted_cols}) VALUES (new.\"id\", {new_cols});\nEND;\n"
+    ));
+    if rebuild {
+        out.push_str(&format!(
+            "\nINSERT INTO \"{fts}\"(\"{fts}\") VALUES ('rebuild');\nINSERT INTO \"{cjk}\"(\"{cjk}\") VALUES ('rebuild');\n"
+        ));
+    }
+    out
+}
+
+fn render_alter_migration(updated: &Resource, plan: &AlterPlan) -> String {
+    let table = &updated.table;
+    let mut out = String::from(MIGRATION_HEADER);
+    out.push_str(&format!(
+        "-- Alter resource {} ({}).\n",
+        updated.name, table
+    ));
+    for field in &plan.added {
+        out.push_str(&format!(
+            "\nALTER TABLE \"{table}\" ADD COLUMN {};\n",
+            column_definition(field)
+        ));
+    }
+    for field in &plan.unique_added {
+        out.push_str(&format!(
+            "\nCREATE UNIQUE INDEX \"railui_uq_{table}_{}\" ON \"{table}\" (\"{}\");\n",
+            field.name, field.name
+        ));
+    }
+    for field in &plan.unique_removed {
+        out.push_str(&format!(
+            "\nDROP INDEX IF EXISTS \"railui_uq_{table}_{field}\";\n"
+        ));
+    }
+    if plan.search_changed {
+        let fts = format!("railui_fts_{table}");
+        let cjk = format!("railui_fts_{table}_cjk");
+        out.push_str(&format!(
+            "\nDROP TRIGGER IF EXISTS \"railui_ai_{table}\";\nDROP TRIGGER IF EXISTS \"railui_ad_{table}\";\nDROP TRIGGER IF EXISTS \"railui_au_{table}\";\nDROP TABLE IF EXISTS \"{fts}\";\nDROP TABLE IF EXISTS \"{cjk}\";\n"
+        ));
+        if !plan.searchable_removed {
+            out.push_str(&render_fts_objects(updated, true));
+        }
+    }
+    out
+}
+
+/// Alter an existing resource by adding fields and updating generated index or
+/// display metadata. Destructive or storage-changing edits are rejected with a
+/// validation error and leave all files untouched.
+pub fn alter_resource(
+    project_dir: &Path,
+    resource: Resource,
+) -> Result<GenerateReport, CodegenError> {
+    alter_resource_with_weights(project_dir, resource, &BTreeSet::new())
+}
+
+/// Alter a resource, using `explicit_weights` (field names that carried an
+/// explicit `:weight=` modifier) to tell an omitted weight from a deliberate
+/// reset to the default `1.0`.
+pub fn alter_resource_with_weights(
+    project_dir: &Path,
+    mut resource: Resource,
+    explicit_weights: &BTreeSet<String>,
+) -> Result<GenerateReport, CodegenError> {
+    let mut schema = load_schema(project_dir)?;
+    let index = schema
+        .resources
+        .iter()
+        .position(|r| r.name == resource.name)
+        .ok_or_else(|| {
+            CodegenError::Validation(vec![ValidationError::new(
+                "RAILUI_RESOURCE_NOT_FOUND",
+                "schema.json.resources",
+                format!(
+                    "resource `{}` does not exist; run without `--alter` to create it",
+                    resource.name
+                ),
+            )])
+        })?;
+    let existing = schema.resources[index].clone();
+    if existing.table != resource.table {
+        return Err(CodegenError::Validation(vec![ValidationError::new(
+            "RAILUI_TABLE_IMMUTABLE",
+            format!("schema.json.resources.{}.table", resource.name),
+            format!(
+                "resource `{}` uses table `{}`; changing the table needs a hand-written migration",
+                resource.name, existing.table
+            ),
+        )]));
+    }
+    // The CLI field specs have no label modifier; keep existing labels unless
+    // the caller supplied a new one, so an alter never drops a custom label.
+    // Keep an existing non-default search weight when the spec omits
+    // `:weight=`. An explicit `:weight=1` is a reset and must not be replaced
+    // by the stored weight.
+    for field in &mut resource.fields {
+        if field.label.is_none() {
+            if let Some(old) = existing.field(&field.name) {
+                field.label = old.label.clone();
+            }
+        }
+        if field.searchable
+            && field.search_weight == DEFAULT_SEARCH_WEIGHT
+            && !explicit_weights.contains(&field.name)
+        {
+            if let Some(old) = existing.field(&field.name) {
+                field.search_weight = old.search_weight;
+            }
+        }
+    }
+    schema.resources[index] = resource.clone();
+    validate_schema(&schema)?;
+    let plan = plan_alter(&existing, &resource)?;
+
+    let mut report = GenerateReport::default();
+    if plan.has_db_changes() {
+        let migration_path = next_migration_path(project_dir, "alter", &resource.table)?;
+        let sql = render_alter_migration(&resource, &plan);
+        write_atomic(&migration_path, sql.as_bytes()).map_err(|e| io_err(&migration_path, e))?;
+        report.created.push(migration_path);
+    }
+
+    let schema_path = project_dir.join("schema.json");
+    let new_schema_text = schema
+        .to_json_pretty()
+        .map_err(|e| CodegenError::Conflict(format!("could not render schema: {e}")))?;
+    let changed = fs::read_to_string(&schema_path)
+        .map(|old| old != new_schema_text)
+        .unwrap_or(true);
+    if changed {
+        save_schema(project_dir, &schema)?;
+        report.updated.push(schema_path);
+    } else {
+        report.skipped.push(schema_path);
+    }
+
+    report.extend(generate_models(project_dir, &schema)?);
+    Ok(report)
+}
+
 /// Default table name for a resource name (used by callers that do not pass `--table`).
 pub fn default_table_for(resource_name: &str) -> String {
     resource_name_to_table(resource_name)
@@ -774,7 +1183,17 @@ pub fn resource_from_specs(
     table: Option<&str>,
     field_specs: &[String],
 ) -> Result<Resource, CodegenError> {
-    let fields = parse_field_specs(field_specs)?;
+    Ok(resource_from_specs_with_weights(name, table, field_specs)?.0)
+}
+
+/// Build a resource definition and return the names of fields that carried an
+/// explicit `:weight=` modifier, for `--alter` weight-reset detection.
+pub fn resource_from_specs_with_weights(
+    name: &str,
+    table: Option<&str>,
+    field_specs: &[String],
+) -> Result<(Resource, BTreeSet<String>), CodegenError> {
+    let (fields, explicit_weights) = parse_field_specs_with_weights(field_specs)?;
     let table = table
         .map(|t| t.to_string())
         .unwrap_or_else(|| resource_name_to_table(name));
@@ -788,7 +1207,7 @@ pub fn resource_from_specs(
         resources: vec![resource.clone()],
     };
     validate_schema(&probe)?;
-    Ok(resource)
+    Ok((resource, explicit_weights))
 }
 
 // Keep `pretty_json` linked for callers that build their own JSON reports.

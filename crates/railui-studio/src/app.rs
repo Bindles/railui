@@ -6,17 +6,21 @@ use std::time::{Duration, Instant};
 
 use railui_core::{NodeBody, NodeKind};
 use railui_ui::gpui::{
-    AnyElement, Context, Entity, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Render, ScrollHandle, Styled, Subscription, Task, Window, div,
-    prelude::*, px, rgb,
+    AnyElement, App, Context, Entity, IntoElement, KeystrokeEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollHandle, Styled, Subscription, Task,
+    Window, div, prelude::*, px, rgb, rgba,
 };
+use railui_ui::gpui_component::{WindowExt, input::AnyInputState};
 use railui_ui::{
     ButtonKind, InputState, Theme, button, input_element, input_value, new_input, on_input_change,
 };
 
 use crate::canvas;
 use crate::panels;
-use crate::state::{CanvasMetrics, DiskStatus, PointerPx, StudioError, StudioState};
+use crate::state::{
+    CanvasMetrics, DiskStatus, PointerPx, StudioError, StudioShortcut, StudioState,
+    resolve_shortcut,
+};
 
 const CONFLICT_MESSAGE: &str = "File changed on disk. Choose Overwrite or Discard.";
 
@@ -58,7 +62,9 @@ pub(crate) struct StudioApp {
     started: Instant,
     first_frame_logged: bool,
     trace: bool,
+    close_prompt: bool,
     _poll_task: Option<Task<()>>,
+    _shortcut_subscription: Option<Subscription>,
 }
 
 fn env_flag(name: &str) -> bool {
@@ -140,20 +146,132 @@ impl StudioApp {
         started: Instant,
     ) -> Self {
         let trace = env_flag("RAILUI_TRACE");
+        let initial_status = state.recovery_notice().map(ToOwned::to_owned);
         let mut app = Self {
             state,
             theme: Theme::DARK,
-            status: None,
+            status: initial_status,
             inspector: None,
             scroll: ScrollHandle::new(),
             started,
             first_frame_logged: false,
             trace,
+            close_prompt: false,
             _poll_task: None,
+            _shortcut_subscription: None,
         };
+        app.install_shortcut_listener(cx);
+        app.install_close_handler(window, cx);
         app.refresh_inspector(window, cx);
         app.start_poll_task(window, cx);
         app
+    }
+
+    fn install_close_handler(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |_window, cx| {
+            weak.upgrade()
+                .map(|entity| entity.update(cx, |app, cx| app.should_allow_close(cx)))
+                .unwrap_or(true)
+        });
+    }
+
+    /// Window close callback: allow clean windows to close, otherwise show the
+    /// in-app Save & Close / Discard & Close / Cancel prompt and interrupt.
+    fn should_allow_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.state.is_dirty() {
+            return true;
+        }
+        if !self.close_prompt {
+            self.close_prompt = true;
+            self.set_status("Save or discard your changes before closing.");
+            cx.notify();
+        }
+        false
+    }
+
+    fn install_shortcut_listener(&mut self, cx: &mut Context<Self>) {
+        let handler = cx.listener(
+            |this: &mut StudioApp,
+             event: &KeystrokeEvent,
+             window: &mut Window,
+             cx: &mut Context<StudioApp>| { this.on_keystroke(event, window, cx) },
+        );
+        let subscription = cx.intercept_keystrokes(move |event: &KeystrokeEvent, window, cx| {
+            handler(event, window, cx);
+        });
+        self._shortcut_subscription = Some(subscription);
+    }
+
+    fn inspector_input_focused(&self, window: &Window, cx: &App) -> bool {
+        let Some(controls) = &self.inspector else {
+            return false;
+        };
+        [controls.primary.as_ref(), controls.secondary.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|input| {
+                AnyInputState::from(input.clone())
+                    .focus_handle(cx)
+                    .is_focused(window)
+            })
+    }
+
+    fn on_keystroke(
+        &mut self,
+        event: &KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        if self.close_prompt {
+            cx.stop_propagation();
+            if keystroke.key.eq_ignore_ascii_case("escape") && !keystroke.modifiers.alt {
+                self.on_close_cancel(cx);
+            }
+            return;
+        }
+        let text_input_focused =
+            window.has_focused_input(cx) || self.inspector_input_focused(window, cx);
+        let Some(shortcut) = resolve_shortcut(
+            &keystroke.key,
+            keystroke.modifiers.control,
+            keystroke.modifiers.shift,
+            keystroke.modifiers.alt,
+            text_input_focused,
+        ) else {
+            return;
+        };
+        cx.stop_propagation();
+        self.perform_shortcut(shortcut, window, cx);
+    }
+
+    fn perform_shortcut(
+        &mut self,
+        shortcut: StudioShortcut,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match shortcut {
+            StudioShortcut::Save => self.on_save(cx),
+            StudioShortcut::Undo => self.on_undo(window, cx),
+            StudioShortcut::Redo => self.on_redo(window, cx),
+            StudioShortcut::Delete => self.on_delete(window, cx),
+            StudioShortcut::Escape => self.on_escape(window, cx),
+        }
+    }
+
+    fn on_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.drag_preview().is_some() {
+            self.state.cancel_pointer();
+            self.clear_status_unless_conflict();
+            cx.notify();
+        } else if self.state.selection().is_some() {
+            self.state.select(None);
+            self.clear_status_unless_conflict();
+            self.refresh_inspector(window, cx);
+            cx.notify();
+        }
     }
 
     fn metrics(&self, window: &Window) -> CanvasMetrics {
@@ -194,6 +312,13 @@ impl StudioApp {
                                     this.set_status(message);
                                     cx.notify();
                                 }
+                            }
+                        }
+                        if let Err(err) = this.state.write_recovery() {
+                            let message = format!("Recovery write failed: {err}");
+                            if this.status.as_deref() != Some(message.as_str()) {
+                                this.set_status(message);
+                                cx.notify();
                             }
                         }
                     })
@@ -422,7 +547,7 @@ impl StudioApp {
     fn on_switch_screen(&mut self, screen_id: String, window: &mut Window, cx: &mut Context<Self>) {
         match self.state.switch_screen(&screen_id) {
             Ok(()) => {
-                self.status = None;
+                self.status = self.state.recovery_notice().map(ToOwned::to_owned);
                 self.refresh_inspector(window, cx);
             }
             Err(StudioError::UnsavedChanges) => {
@@ -489,11 +614,58 @@ impl StudioApp {
     }
 
     fn on_save(&mut self, cx: &mut Context<Self>) {
+        let status = match self.state.save() {
+            Ok(_) => "Saved.".to_string(),
+            Err(StudioError::Validation(errors)) => format_errors(&errors),
+            Err(StudioError::ExternalChange) => CONFLICT_MESSAGE.to_string(),
+            Err(err) => err.to_string(),
+        };
+        self.set_status(status);
+        cx.notify();
+    }
+
+    fn on_close_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.state.save() {
-            Ok(_) => self.set_status("Saved."),
-            Err(StudioError::Validation(errors)) => self.set_status(format_errors(&errors)),
-            Err(StudioError::ExternalChange) => self.set_status(CONFLICT_MESSAGE),
-            Err(err) => self.set_status(err.to_string()),
+            Ok(_) => {
+                self.close_prompt = false;
+                self.set_status("Saved.");
+                cx.notify();
+                window.remove_window();
+            }
+            Err(StudioError::Validation(errors)) => {
+                self.set_status(format_errors(&errors));
+                cx.notify();
+            }
+            Err(StudioError::ExternalChange) => {
+                self.set_status(CONFLICT_MESSAGE);
+                cx.notify();
+            }
+            Err(err) => {
+                self.set_status(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_close_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.state.discard_changes() {
+            Ok(()) => {
+                self.close_prompt = false;
+                self.status = None;
+                cx.notify();
+                window.remove_window();
+            }
+            Err(err) => {
+                self.set_status(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_close_cancel(&mut self, cx: &mut Context<Self>) {
+        self.close_prompt = false;
+        if self.status.as_deref() == Some("Save or discard your changes before closing.") {
+            self.status = None;
         }
         cx.notify();
     }
@@ -1059,7 +1231,8 @@ impl Render for StudioApp {
         let right = self.render_inspector(theme, cx);
         let bottom = self.render_status_bar(theme, cx);
 
-        div()
+        let mut root = div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -1076,6 +1249,79 @@ impl Render for StudioApp {
                     .child(center)
                     .child(right),
             )
-            .child(bottom)
+            .child(bottom);
+
+        if self.close_prompt {
+            let screen_id = self.state.screen().id.clone();
+            root = root.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgba(0x000000b3))
+                    .child(
+                        div()
+                            .w(px(420.0))
+                            .p_4()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .bg(rgb(theme.panel))
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .text_color(rgb(theme.text))
+                                    .child("Unsaved changes"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(theme.muted))
+                                    .child(format!("Save changes to {screen_id} before closing?")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(button(
+                                        "studio-close-save",
+                                        "Save & Close",
+                                        ButtonKind::Primary,
+                                        theme,
+                                        cx.listener(|this, _ev, window, cx| {
+                                            this.on_close_save(window, cx)
+                                        }),
+                                    ))
+                                    .child(button(
+                                        "studio-close-discard",
+                                        "Discard & Close",
+                                        ButtonKind::Danger,
+                                        theme,
+                                        cx.listener(|this, _ev, window, cx| {
+                                            this.on_close_discard(window, cx)
+                                        }),
+                                    ))
+                                    .child(button(
+                                        "studio-close-cancel",
+                                        "Cancel",
+                                        ButtonKind::Secondary,
+                                        theme,
+                                        cx.listener(|this, _ev, _window, cx| {
+                                            this.on_close_cancel(cx)
+                                        }),
+                                    )),
+                            ),
+                    ),
+            );
+        }
+
+        root
     }
 }

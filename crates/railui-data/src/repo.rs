@@ -8,9 +8,7 @@ use serde_json::{Map, Value};
 use crate::error::DataError;
 use crate::fts;
 use crate::migrations;
-use crate::sql::{
-    build_fts_query, page_limit, quote_ident, select_columns_sql, validate_ident, validate_schema,
-};
+use crate::sql::{page_limit, quote_ident, select_columns_sql, validate_ident, validate_schema};
 use crate::types::{ListQuery, ListResult, MigrationReport, MigrationStatus, Record};
 use crate::validate::{WriteMode, sql_to_json, validate_and_convert};
 
@@ -75,28 +73,51 @@ impl Repository {
             .ok_or_else(|| DataError::UnknownResource(name.to_string()))
     }
 
+    fn has_cjk_index(&self, resource: &Resource) -> Result<bool, DataError> {
+        let name = fts::cjk_fts_table(&resource.table);
+        let exists = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+                params![name],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        Ok(exists)
+    }
+
+    fn search_plan(
+        &self,
+        resource: &Resource,
+        search: Option<&str>,
+    ) -> Result<fts::SearchPlan, DataError> {
+        let raw_search = search.map(str::trim).filter(|s| !s.is_empty());
+        let Some(raw) = raw_search else {
+            return Ok(fts::SearchPlan::None);
+        };
+        if !fts::search_supported(resource) {
+            return Err(DataError::SearchUnsupported(resource.name.clone()));
+        }
+        let has_cjk = self.has_cjk_index(resource)?;
+        fts::plan_search(resource, raw, has_cjk)
+    }
+
     pub fn count(&self, resource_name: &str, search: Option<&str>) -> Result<u64, DataError> {
         let resource = self.resource(resource_name)?;
-        let raw_search = search.map(str::trim).filter(|s| !s.is_empty());
-        let fts_query = if let Some(raw) = raw_search {
-            if !fts::search_supported(resource) {
-                return Err(DataError::SearchUnsupported(resource.name.clone()));
-            }
-            match build_fts_query(raw) {
-                Some(query) => Some(query),
-                None => return Ok(0),
-            }
-        } else {
-            None
-        };
-        let search_active = fts_query.is_some();
-        let sql = fts::count_sql(resource, search_active)?;
-        let count: i64 = if let Some(query) = fts_query {
-            self.conn
-                .query_row(&sql, params![query], |row| row.get(0))?
-        } else {
-            self.conn.query_row(&sql, [], |row| row.get(0))?
-        };
+        let plan = self.search_plan(resource, search)?;
+        if matches!(plan, fts::SearchPlan::NoTerms) {
+            return Ok(0);
+        }
+        let sql = fts::count_sql(resource, &plan)?;
+        let values = plan
+            .params()
+            .into_iter()
+            .map(SqlValue::Text)
+            .collect::<Vec<_>>();
+        let count: i64 = self
+            .conn
+            .query_row(&sql, params_from_iter(values.iter()), |row| row.get(0))?;
         Ok(count.max(0) as u64)
     }
 
@@ -104,55 +125,40 @@ impl Repository {
         let resource = self.resource(resource_name)?;
         validate_ident(&resource.table)?;
 
-        let raw_search = query
-            .search
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let fts_query = if let Some(raw) = raw_search {
-            if !fts::search_supported(resource) {
-                return Err(DataError::SearchUnsupported(resource.name.clone()));
-            }
-            match build_fts_query(raw) {
-                Some(q) => Some(q),
-                None => {
-                    return Ok(ListResult {
-                        rows: Vec::new(),
-                        total: 0,
-                    });
-                }
-            }
-        } else {
-            None
-        };
-        let search_active = fts_query.is_some();
+        let plan = self.search_plan(resource, query.search.as_deref())?;
+        if matches!(plan, fts::SearchPlan::NoTerms) {
+            return Ok(ListResult {
+                rows: Vec::new(),
+                total: 0,
+            });
+        }
 
         let columns = select_columns_sql(resource)?;
-        let count_sql = fts::count_sql(resource, search_active)?;
-        let page_sql = fts::page_sql(resource, &columns, search_active, query.sort.as_ref())?;
+        let count_sql = fts::count_sql(resource, &plan)?;
+        let page_sql = fts::page_sql(resource, &columns, &plan, query.sort.as_ref())?;
 
-        let total: i64 = if let Some(q) = &fts_query {
+        let text_values = plan
+            .params()
+            .into_iter()
+            .map(SqlValue::Text)
+            .collect::<Vec<_>>();
+        let total: i64 =
             self.conn
-                .query_row(&count_sql, params![q], |row| row.get(0))?
-        } else {
-            self.conn.query_row(&count_sql, [], |row| row.get(0))?
-        };
+                .query_row(&count_sql, params_from_iter(text_values.iter()), |row| {
+                    row.get(0)
+                })?;
         let total = total.max(0) as u64;
 
         let limit = page_limit(query.page.limit) as i64;
         let offset = query.page.offset as i64;
+        let mut page_values = text_values;
+        page_values.push(SqlValue::Integer(limit));
+        page_values.push(SqlValue::Integer(offset));
         let mut stmt = self.conn.prepare(&page_sql)?;
+        let mut rows = stmt.query(params_from_iter(page_values.iter()))?;
         let mut rows_out = Vec::new();
-        if let Some(q) = fts_query.as_deref() {
-            let mut rows = stmt.query(params![q, limit, offset])?;
-            while let Some(row) = rows.next()? {
-                rows_out.push(record_from_row(resource, row)?);
-            }
-        } else {
-            let mut rows = stmt.query(params![limit, offset])?;
-            while let Some(row) = rows.next()? {
-                rows_out.push(record_from_row(resource, row)?);
-            }
+        while let Some(row) = rows.next()? {
+            rows_out.push(record_from_row(resource, row)?);
         }
         Ok(ListResult {
             rows: rows_out,

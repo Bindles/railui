@@ -20,7 +20,7 @@ Form screens need at least one `save_record` button. The generated new and
 edit screens have Save, Back, and (on edit) Delete buttons.
 
 When a save fails, the runtime shows the message in a banner. Field-level
-messages show next to the matching field. Some examples:
+messages show in red in the matching field's label row. Some examples:
 
 - Empty required field.
 - Wrong number format in an integer or float field.
@@ -57,13 +57,69 @@ mod actions;
 fn main() {
     let mut registry = railui_runtime::ActionRegistry::new();
     actions::register(&mut registry);
-    railui_runtime::run_project(env!("CARGO_MANIFEST_DIR"), registry);
+    railui_runtime::run_project_default(registry);
 }
 ```
+
+`run_project_default` resolves the project folder at runtime from
+`RAILUI_PROJECT_DIR`, the current directory, or the executable directory (each
+directory search checks up to 8 ancestor levels). The old
+`railui_runtime::run_project(project_dir, registry)` entry point still exists
+when an app needs to pass a path explicitly.
 
 After you change Rust code, restart `railui dev`. Screen files reload live;
 Rust code does not in 1.0. A Rust generation hot swap is a roadmap candidate,
 not part of this release; see [hot-reload.md](hot-reload.md).
+
+### Repository access
+
+Both `ActionContext` and `ActionTask` have `open_repository()`. It returns a
+`railui_runtime::Repository` connection to `<project>/railui.db` with the
+loaded schema. The runtime applies migrations at startup. Actions do not apply
+migrations. Each call opens a separate SQLite connection; WAL mode and the busy
+timeout let it share the database with the running window. `railui_runtime`
+re-exports the data types that actions need: `Repository`, `Record`,
+`ListQuery`, `ListResult`, `Page`, `Sort`, `SortDir`, `DataError`,
+`FieldError`, `FieldErrorCode`, `MigrationReport`, and `MigrationStatus`.
+
+### Async actions
+
+Sync actions run on the UI thread. Keep them short. For database work or other
+slow work, use `register_async`. The handler gets an owned `ActionTask` and
+returns a future. The runtime runs the future on GPUI's background executor
+(worker threads), so the window stays responsive. It applies the returned
+`ActionOutcome` on the UI thread.
+
+```rust
+use railui_runtime::{ActionOutcome, ActionRegistry};
+
+pub fn register(registry: &mut ActionRegistry) {
+    registry.register_async("posts.count", |task| async move {
+        let resource = task
+            .resource_name
+            .clone()
+            .unwrap_or_else(|| "Post".to_string());
+        let repo = task
+            .open_repository()
+            .map_err(|err| err.to_string())?;
+        let result = repo
+            .list(&resource, &railui_runtime::ListQuery::default())
+            .map_err(|err| err.to_string())?;
+        Ok(ActionOutcome::Message(format!(
+            "{} {}",
+            result.total, resource
+        )))
+    });
+}
+```
+
+The runtime shows `Running <action>...` until the action finishes. An async
+action that returns `Refresh` reloads the current screen and discards unsaved
+form edits; save first if you changed other fields. If you start another
+action, move to another screen, or a successful screen reload happens first,
+the runtime ignores the old result. The background work is not cancelled.
+There is no progress bar or cancel button. To reuse a shared helper that takes
+`&ActionContext`, call `task.context()` inside the async block.
 
 ### Add a button
 
@@ -84,9 +140,9 @@ Action names use lowercase snake_case, optionally with one dot:
 `^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)?$`. For example `posts.archive` or
 `rebuild_index`.
 
-### `ActionContext`
+### `ActionContext` and `ActionTask`
 
-An action receives:
+A sync action receives:
 
 ```rust
 pub struct ActionContext<'a> {
@@ -97,16 +153,28 @@ pub struct ActionContext<'a> {
 }
 ```
 
+An async action receives an owned task:
+
+```rust
+pub struct ActionTask {
+    pub project_dir: PathBuf,
+    pub schema: Schema,
+    pub resource_name: Option<String>,
+    pub record_id: Option<i64>,
+}
+```
+
 - `project_dir`: the project folder.
 - `schema`: the loaded schema.
 - `resource_name`: the resource `name` (for example `Post`) on resource
   screens; `None` on non-resource screens.
 - `record_id`: `Some(id)` on edit screens; `None` on list and new screens.
 
-In railui 1.0, custom actions do not receive a repository handle. They can
-read project files and inspect the schema. Use `ActionOutcome` to ask the
-runtime to refresh data or open a screen. Keep action code fast; it runs on
-the UI thread.
+Both types have `open_repository()` for database access. `ActionTask::context()`
+borrows the task as an `ActionContext` so sync and async handlers can share
+helpers. Use `ActionOutcome` to ask the runtime to refresh data or open a
+screen. A sync handler runs on the UI thread. An async handler runs on GPUI's
+background executor and returns its outcome to the UI thread.
 
 ### `ActionOutcome`
 

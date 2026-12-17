@@ -49,7 +49,8 @@ or delete screen files.
   the top bar shows **Overwrite** and **Discard** buttons.
 
 The status bar shows the screen file path, saved/dirty state, and the latest
-message.
+message. Closing with unsaved edits opens an in-app prompt described under
+[Unsaved edits and recovery](#unsaved-edits-and-recovery).
 
 ## Canvas and grid
 
@@ -149,8 +150,50 @@ Other actions:
 - The dirty state compares the current screen's canonical pretty JSON with the
   last saved JSON. If you undo back to the saved state, the screen becomes
   clean again. Selecting a node never makes the screen dirty.
-- Closing the window with unsaved edits does not prompt in 1.0. The dirty badge
-  is the only warning. Save first.
+- If you try to close the window with unsaved edits, Studio interrupts the
+  close and shows an in-app prompt with **Save & Close**, **Discard & Close**,
+  and **Cancel**. Clean windows close immediately.
+
+## Unsaved edits and recovery
+
+Studio writes an automatic recovery snapshot while the open screen has unsaved
+edits:
+
+- The snapshot is `.railui/recovery/<screen-id>.json` inside the project (for
+  example `.railui/recovery/posts.list.json`). The folder is ignored by git.
+- While the screen is dirty, Studio checks for changed edits about every
+  300 ms and writes the snapshot atomically when the content changed. A clean
+  screen clears the snapshot.
+- The snapshot stores the unsaved screen, the last saved JSON, and the disk
+  bytes it was based on. It never overwrites the screen file.
+
+When Studio opens a screen, it checks that screen's recovery snapshot:
+
+- If the snapshot is valid, differs from the file on disk, and is based on the
+  current disk file, Studio opens with the recovered screen as unsaved edits.
+  The status bar shows `Recovered unsaved edits.` Selection is cleared, undo
+  and redo start empty, and validation diagnostics are recalculated.
+- If the screen file changed on disk since the snapshot was written, Studio
+  opens the recovered screen as unsaved edits in conflict. The status bar
+  warns that the file changed and shows **Overwrite** and **Discard**.
+- If the recovered screen matches the file on disk, the snapshot is redundant
+  and is removed. Corrupt or schema-invalid snapshots are ignored and Studio
+  opens the disk screen normally.
+- Saving, overwriting, discarding, reloading from disk, or switching screens
+  clears the snapshot. A recovery snapshot is stored per screen; switching to
+  a screen with a recovery snapshot restores it the same way as opening it.
+
+When a close is interrupted because of unsaved edits, the prompt offers:
+
+- **Save & Close** saves the current screen and closes only when the save
+  succeeds. Validation errors or a disk conflict keep the window open and show
+  the error in the status bar; resolve them first.
+- **Discard & Close** reloads the file from disk, clears recovery, and closes.
+- **Cancel** (or `Escape`) closes the prompt and keeps editing.
+
+Recovery is per screen and per project. It does not survive a schema change
+that makes the snapshot invalid, and edits newer than the last snapshot (up to
+about 300 ms) can be lost in a hard crash.
 
 ## Saving
 
@@ -159,10 +202,10 @@ diagnostics stay visible. If validation passes, Studio writes pretty JSON
 (two-space indent, one trailing newline) to a temporary file in `screens/` and
 renames it over the screen file.
 
-A successful save updates the saved bytes, clears the dirty state, and records
-the screen in `.railui/studio.json`. The running `railui dev` app reloads the
-valid file without a restart (target under 200 ms after the write; see
-[limitations.md](limitations.md)).
+A successful save updates the saved bytes, clears the dirty state, clears the
+recovery snapshot, and records the screen in `.railui/studio.json`. The
+running `railui dev` app reloads the valid file without a restart (target under
+200 ms after the write; see [limitations.md](limitations.md)).
 
 ## External changes and conflicts
 
@@ -173,17 +216,34 @@ Studio polls the open screen file about every 300 ms.
   file automatically. History and selection reset to the disk version.
 - If the file changed on disk while you have unsaved edits, Studio shows a
   conflict. It keeps your edits in memory and does not overwrite either side.
+  This also applies right after reopening a recovered snapshot whose base disk
+  file has changed.
 - While conflicted, a normal Save is refused. Choose **Overwrite** to write
   your version over the disk file, or **Discard** to reload the disk version
-  and lose your edits.
+  and lose your edits and recovery snapshot.
 - **Reload** reloads the open file when the screen is clean. While dirty, use
   **Discard** instead.
 
 ## Keyboard shortcuts
 
-Studio 1.0 has no keyboard shortcuts. Use the top and inspector buttons for
-Save, Undo, Redo, Duplicate, and Delete. Inspector inputs support normal text
-editing keys. Arrow-key nudging is not in 1.0.
+| Keys | Action |
+|---|---|
+| `Ctrl+S` | Save the current screen. Works even while an inspector text input has focus. |
+| `Ctrl+Z` | Undo. Ignored while an inspector text input has focus. |
+| `Ctrl+Shift+Z` or `Ctrl+Y` | Redo. Ignored while an inspector text input has focus. |
+| `Delete` or `Backspace` | Delete the selected node. With no selection, the status bar shows "Select a component first." Ignored while an inspector text input has focus. |
+| `Escape` | While a move or resize drag is active, cancel the drag and keep the selection. Otherwise clear the selection. Ignored while an inspector text input has focus. |
+
+While an inspector text input has focus, only `Ctrl+S` is intercepted; `Ctrl+Z`,
+`Ctrl+Shift+Z`, `Ctrl+Y`, `Delete`, `Backspace`, and `Escape` reach the text
+input as normal editing keys. Alt-modified keys and unrelated keys are not
+intercepted. The toolbar and inspector buttons remain available for every
+command. Arrow-key nudging is not in 1.0.
+
+`python3 scripts/studio_smoke.py` is a live X11 smoke test under isolated
+Sway + Xwayland. It selects a node and checks Delete, Ctrl+Z, Ctrl+Shift+Z,
+Ctrl+S, the recovery snapshot, the dirty-close prompt with Escape cancel, and
+clean close. The prompt's buttons are still pointer-only.
 
 ## Preview vs runtime
 
@@ -201,6 +261,8 @@ the final look in the running app.
 - No z-order commands; node order is the order in the screen file.
 - No creation, deletion, or renaming of screen files, and no schema editing.
 - One window; no simultaneous editing of the same project.
-- Unsaved edits are not recovered after closing the window or crashing.
+- Automatic recovery keeps one snapshot per screen under `.railui/recovery/`
+  and refreshes it about every 300 ms while dirty; the newest edits before a
+  hard crash can be lost. Corrupt or schema-invalid snapshots are ignored.
 - Screens can grow to 120 rows. Studio does not virtualize its canvas; very
   large screens may feel slower than small ones.

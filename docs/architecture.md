@@ -1,8 +1,9 @@
 # Architecture
 
-railui has seven crates, one generated app example, and one optional standalone
-builder binary. The framework is split so data, schema, layout, and UI can be
-tested without opening a window where possible.
+railui has seven crates, two example apps (`examples/shop` generated and
+`examples/roadmap` tasklist), and one optional standalone builder binary. The
+framework is split so data, schema, layout, and UI can be tested without
+opening a window where possible.
 
 ## Crates
 
@@ -21,11 +22,11 @@ The CLI launches the generated app and Studio as child processes.
 |---|---|
 | `railui-core` | Schema and screen document types, JSON parsing, validation, grid geometry, file loaders, atomic writes. No GPUI and no SQLite. |
 | `railui-data` | One SQLite connection, migrations, validation, CRUD, unique checks, FTS5 search, sorting, paging, benchmark. |
-| `railui-codegen` | Project scaffold, field-spec parser, default screens, migration SQL, generated Rust models. |
+| `railui-codegen` | Project scaffold (including optional `--vendor` framework crates), field-spec parser, default screens, migration SQL, generated Rust models. |
 | `railui-ui` | Pins GPUI and gpui-component. Theme, grid-to-pixel math, buttons, banners, text input helpers, static preview renderer. No SQL. |
-| `railui-runtime` | Loads a project, applies migrations, opens the GPUI window, renders interactive screens, runs actions, watches screen files. |
-| `railui-studio` | Separate builder binary. Pure `StudioState` for editing and history, plus a GPUI window for palette, canvas, inspector, and save. |
-| `railui-cli` | The `railui` command. Coordinates codegen, data, and child processes. |
+| `railui-runtime` | Resolves the project folder, loads a project, applies migrations, checks schema/database match, opens the GPUI window, renders interactive screens, runs actions, watches screen files and schema changes. |
+| `railui-studio` | Separate builder binary. Pure `StudioState` for editing, history, recovery snapshots, plus a GPUI window with keyboard shortcuts, palette, canvas, inspector, save, and an unsaved-close prompt. |
+| `railui-cli` | The `railui` command. Coordinates codegen, data, and child processes (`new --vendor` supports vendored framework crates). |
 
 Only `railui-ui` lists GPUI crates directly. `railui-runtime` and
 `railui-studio` import them through `railui_ui::gpui` and
@@ -52,28 +53,39 @@ myapp/
     posts.new.json
     posts.edit.json
   src/
-    main.rs               # build ActionRegistry, call run_project
+    main.rs               # build ActionRegistry, call run_project_default
     actions.rs            # custom Rust actions
     generated/
       mod.rs
       models.rs           # generated typed structs
   railui.db               # created at runtime, ignored by git
   .railui/studio.json     # last Studio screen, ignored by git
+  .railui/recovery/       # Studio unsaved-edit snapshots, ignored by git
 ```
 
-The CLI embeds its framework path when `railui new` runs. The generated
-`Cargo.toml` uses `railui-runtime = { path = "<framework-root>/crates/railui-runtime" }`.
-This is why the 1.0 workflow keeps the framework checkout available.
+By default the generated `Cargo.toml` uses
+`railui-runtime = { path = "<framework-root>/crates/railui-runtime" }` and
+keeps the framework checkout available. With `railui new --vendor`, the CLI
+copies `railui-core`, `railui-data`, `railui-ui`, and `railui-runtime` into
+`vendor/railui/crates` and writes the relative path
+`vendor/railui/crates/railui-runtime`; Cargo still resolves registry crates.
+Generated `main.rs` calls `run_project_default`, which finds the project folder
+from `RAILUI_PROJECT_DIR`, cwd, or the executable dir (checking each directory
+and up to 8 ancestor levels).
 
 ## Resource pipeline
 
 1. `railui generate resource Post ...` parses field specs into `railui_core::Field`
-   values and validates a candidate `Schema`.
-2. `railui-codegen` writes the next migration SQL, missing default screens,
-   `schema.json`, and generated models.
+   values and validates a candidate `Schema`. With `--alter`, it updates an
+   existing resource and plans additive fields, unique-index changes, and FTS5
+   rebuild/drop of both search indexes when searchable fields change. Weight
+   changes update `schema.json` without a migration.
+2. `railui-codegen` writes the next create or alter migration SQL, missing
+   default screens (create only), `schema.json`, and generated models.
 3. On startup, `railui-runtime` loads and validates `schema.json` and every
    screen before opening a window. It applies pending migrations from
-   `migrations/`.
+   `migrations/`, then checks that each resource's table and columns exist in
+   the database; a mismatch stops startup with a `railui migrate` hint.
 4. Screens are looked up by convention: `<table>.list`, `<table>.new`, and
    `<table>.edit`. Clicking a row opens `.edit`; the new-record button opens
    `.new`; a successful save returns to `.list`.
@@ -94,13 +106,24 @@ They are not required by the runtime to draw CRUD screens.
   bound as a SQL parameter. Identifiers are checked against the schema and
   quoted; user text never becomes an identifier.
 - Search uses FTS5 external-content tables with insert, update, and delete
-  triggers. Searchable text fields are indexed. Query input is split into
-  alphanumeric terms and each term becomes a quoted prefix token joined with
-  AND, so operators in user input do not act as FTS syntax.
+  triggers. Generated migrations create two indexes over the searchable text
+  fields: `unicode61 remove_diacritics 2` for normal prefix search and
+  `trigram remove_diacritics 2` for CJK substring search. Query input is split
+  into alphanumeric terms. Normal text becomes quoted prefix tokens joined with
+  AND; CJK input with every term at least three characters uses the trigram
+  table; one- or two-character CJK terms, and databases created before the
+  trigram index existed, use a bound-parameter substring scan over searchable
+  columns. Terms are quoted or bound, so operators in user input do not act as
+  FTS syntax. The search count query counts matching FTS rows directly; the
+  page query joins the base table for the requested columns. See
+  [search.md](search.md) for the how and why.
 - Paging is offset/limit with a limit clamped to 1–500. The runtime requests
   pages of 200 rows and renders visible rows through GPUI's `uniform_list`.
-  Default sort is `id DESC`. With an active search and no explicit sort, FTS
-  rank is used, then `id DESC`. Explicit sorts add `id` as a tiebreaker.
+  Default sort is `id DESC`. With an active search and no explicit sort, the
+  page query orders by weighted `bm25(<fts>, weight...) ASC` using each
+  searchable field's `search_weight` (default `1.0`), then `id DESC`. The scan
+  fallback uses a coarse weighted field-match score. Explicit sorts add `id`
+  as a tiebreaker and override relevance.
 - Timestamps are generated by SQLite `strftime` in UTC with millisecond
   precision. Datetime field input is parsed as RFC 3339 and normalized to UTC.
 
@@ -124,6 +147,11 @@ They are not required by the runtime to draw CRUD screens.
   form text to JSON values, then calls the repository.
 - Errors, validation messages, and notices appear in a banner above content.
   A missing custom action shows `Unknown action: <name>` without panicking.
+- Sync custom actions run on the UI thread. `ActionRegistry::register_async`
+  runs futures on GPUI's background executor; handlers get an owned `ActionTask`
+  and can open a separate repository connection with `open_repository()`. The
+  runtime applies outcomes on the UI thread and ignores stale results after
+  navigation or a newer action.
 
 ## Hot reload
 
@@ -133,19 +161,34 @@ same-size rewrites even when the modification time does not change. A GPUI
 task polls it about every 100 ms.
 
 - Any change triggers a whole-set `load_all_screens` pass. A valid set replaces
-  the in-memory screen map. The target is to repaint within 200 ms of the
-  write, but exact write-to-repaint latency is not yet measured.
-- Invalid JSON or validation errors keep the last good screens and show a
-  banner with the file name and messages. The watcher has recorded the bad
-  content, so it retries only after the next content change.
+  the in-memory screen map immediately. The target is to repaint within 200 ms
+  of the write. On 2026-12-17 the repeatable harness
+  (`scripts/reload_harness.py`, isolated headless Sway Wayland) measured valid
+  reloads from write completion to first changed frame (capture-return upper
+  bound): worst 115.13 ms at 1280×800, 140.24 ms at 1600×1000, and 128.08 ms
+  with 6 CPU hogs (10 trials each). See [performance.md](performance.md) for
+  method, raw samples, and limits.
+- Invalid JSON or validation errors keep the last good screens. A short 80 ms
+  settling window (checked on the next 100 ms poll) defers the error banner so
+  a quick two-step editor save can finish without flashing an error. If the
+  files are still invalid after the window, the banner shows; while it is
+  visible the runtime retries the whole set about every 500 ms and on content
+  changes, clearing the reload error when a load succeeds. Timed retry failures
+  are tracked separately from other app errors and notices, so they do not erase
+  form, save, or action feedback. Retries only read and validate screen files;
+  they never run schema changes, migrations, or actions.
 - If the active screen disappears, the runtime returns to the first
   resource's list screen, or an empty welcome page.
 - `schema.json`, migrations, Rust code, and `Cargo.toml` changes need a restart.
-  Rust actions are not hot-reloaded.
+  Rust actions are not hot-reloaded. A running app detects a `schema.json`
+  content change and shows a persistent restart notice; the watcher never
+  reloads schema or runs migrations. A successful screen reload shows
+  `Screens reloaded in N ms`.
 - `RAILUI_NO_WATCH=1` disables screen polling. `RAILUI_START_SCREEN` selects a
-  start screen id. `RAILUI_TRACE=1` prints a first-render timing line and, after
-  each detected change, a screen reload attempt timing line. That line covers
-  the reload handler, not the time from write to repaint.
+  start screen id. `RAILUI_TRACE=1` prints project-load and first-render timing
+  lines and, after each reload attempt (including settling and timed retry
+  attempts), a screen reload attempt timing line. That line covers the reload
+  handler, not the time from write to repaint.
 - The full behavior, limits, Iron comparison, and phased roadmap are in
   [hot-reload.md](hot-reload.md).
 
@@ -164,7 +207,13 @@ and inspector text fields to state calls, then paints the result.
   touch disk.
 - Studio polls the open file for external changes. Clean screens reload;
   dirty screens enter a conflict state where the user can Overwrite or
-  Discard.
+  Discard. While dirty, Studio writes automatic recovery snapshots under
+  `.railui/recovery/`; opening a screen restores a newer recovery snapshot as
+  unsaved edits, and closing with unsaved edits shows a Save & Close / Discard
+  & Close / Cancel prompt.
+- Studio keyboard shortcuts: `Ctrl+S` save, `Ctrl+Z` undo, `Ctrl+Shift+Z` or
+  `Ctrl+Y` redo, Delete/Backspace delete selected node, Escape cancel drag or
+  clear selection. While an input has focus only `Ctrl+S` is intercepted.
 - Last-screen preference is stored in `.railui/studio.json`. Studio does not
   edit schemas or create, rename, or delete screen files.
 
@@ -176,5 +225,6 @@ before window creation go to standard error and exit with code 1. The CLI
 reports validation and user errors with exit code 1, usage errors with 2, and
 I/O or launch failures with 3.
 
-There is no server, account system, network sync, or background worker in 1.0.
-Everything runs in one desktop process per project on one machine.
+There is no server, account system, network sync, or separate worker process
+in 1.0. Everything runs in one desktop process per project on one machine.
+Async custom actions use GPUI's background executor inside that process.

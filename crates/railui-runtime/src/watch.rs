@@ -1,6 +1,108 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// How often the runtime polls the screen watcher.
+pub(crate) const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Minimum quiet time after a failed load before an error banner is shown.
+pub(crate) const ERROR_SETTLE_DELAY: Duration = Duration::from_millis(80);
+/// Delay between retry attempts while a broken screen file keeps the error visible.
+pub(crate) const BROKEN_RETRY_DELAY: Duration = Duration::from_millis(500);
+
+/// What the runtime should do with the error banner after a failed load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailureAction {
+    /// Keep the error hidden during the settling window.
+    Defer,
+    /// Settling finished with the files still invalid; show the error banner.
+    Show,
+    /// The error banner is already visible; keep it and update its text if needed.
+    Keep,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReloadPhase {
+    Idle,
+    Settling { retry_at: Instant },
+    Broken { retry_at: Instant },
+}
+
+/// Small state machine for error settling and broken-file retries.
+///
+/// Valid changes are loaded immediately. A failed load waits through a short
+/// settling window and is retried; only a file that is still broken after that
+/// window shows an error banner. Once broken, the runtime keeps retrying on a
+/// timer until a load succeeds.
+#[derive(Debug)]
+pub(crate) struct ReloadFlow {
+    phase: ReloadPhase,
+}
+
+/// One reload attempt, carrying the trigger details needed to record its outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReloadAttempt {
+    changed: bool,
+    now: Instant,
+}
+
+impl ReloadFlow {
+    pub(crate) fn new() -> Self {
+        Self {
+            phase: ReloadPhase::Idle,
+        }
+    }
+
+    /// Returns an attempt token when a poll found content changes or a
+    /// settle/retry timer is due.
+    pub(crate) fn should_attempt(&self, changed: bool, now: Instant) -> Option<ReloadAttempt> {
+        let due = changed
+            || match self.phase {
+                ReloadPhase::Idle => false,
+                ReloadPhase::Settling { retry_at } | ReloadPhase::Broken { retry_at } => {
+                    now >= retry_at
+                }
+            };
+        due.then_some(ReloadAttempt { changed, now })
+    }
+
+    pub(crate) fn on_success(&mut self) {
+        self.phase = ReloadPhase::Idle;
+    }
+
+    pub(crate) fn on_failure(&mut self, attempt: ReloadAttempt) -> FailureAction {
+        let ReloadAttempt { changed, now } = attempt;
+        match self.phase {
+            ReloadPhase::Idle => {
+                self.phase = ReloadPhase::Settling {
+                    retry_at: now + ERROR_SETTLE_DELAY,
+                };
+                FailureAction::Defer
+            }
+            ReloadPhase::Settling { retry_at } => {
+                if changed {
+                    self.phase = ReloadPhase::Settling {
+                        retry_at: now + ERROR_SETTLE_DELAY,
+                    };
+                    FailureAction::Defer
+                } else if now >= retry_at {
+                    self.phase = ReloadPhase::Broken {
+                        retry_at: now + BROKEN_RETRY_DELAY,
+                    };
+                    FailureAction::Show
+                } else {
+                    FailureAction::Defer
+                }
+            }
+            ReloadPhase::Broken { .. } => {
+                self.phase = ReloadPhase::Broken {
+                    retry_at: now + BROKEN_RETRY_DELAY,
+                };
+                FailureAction::Keep
+            }
+        }
+    }
+}
 
 /// 64-bit FNV-1a content hash. It gives a stable fingerprint without a new
 /// dependency. A collision could hide an edit until the next content change;
@@ -32,6 +134,38 @@ fn scan(dir: &Path) -> BTreeMap<PathBuf, Fingerprint> {
         out.insert(path, fingerprint(&contents));
     }
     out
+}
+
+/// Fingerprints `schema.json` by content hash.
+///
+/// The runtime watches the schema only to warn that a restart is needed. It
+/// never reloads the schema or applies migrations from the watcher.
+pub struct SchemaWatcher {
+    path: PathBuf,
+    fingerprint: Option<Fingerprint>,
+}
+
+impl SchemaWatcher {
+    pub fn new(project_dir: impl AsRef<Path>) -> Self {
+        let path = project_dir.as_ref().join("schema.json");
+        let fingerprint = fs::read(&path).ok().map(|bytes| fingerprint(&bytes));
+        Self { path, fingerprint }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Returns `true` once when the stored schema fingerprint changes,
+    /// including a deletion or recreation of `schema.json`.
+    pub fn poll(&mut self) -> bool {
+        let current = fs::read(&self.path).ok().map(|bytes| fingerprint(&bytes));
+        if current == self.fingerprint {
+            return false;
+        }
+        self.fingerprint = current;
+        true
+    }
 }
 
 /// Fingerprints `screens/*.json` by content hash.
@@ -81,7 +215,29 @@ impl ScreenWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use railui_core::{load_all_screens, load_schema};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn copy_dir(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let target = dst.join(entry.file_name());
+            if path.is_dir() {
+                copy_dir(&path, &target);
+            } else {
+                fs::copy(&path, &target).unwrap();
+            }
+        }
+    }
+
+    fn temp_project(tag: &str) -> PathBuf {
+        let dir = temp_screens_dir(tag);
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/posts");
+        copy_dir(&fixture, &dir);
+        dir
+    }
 
     fn temp_screens_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -163,5 +319,152 @@ mod tests {
         fs::write(dir.join("notes.txt"), "x").unwrap();
         assert_eq!(watcher.poll(), None);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reload_flow_settles_resets_and_retries() {
+        let base = Instant::now();
+        let mut flow = ReloadFlow::new();
+        assert!(flow.should_attempt(false, base).is_none());
+        let attempt = flow.should_attempt(true, base).expect("change attempts");
+        assert_eq!(flow.on_failure(attempt), FailureAction::Defer);
+
+        let settle = base + ERROR_SETTLE_DELAY;
+        assert!(
+            flow.should_attempt(false, settle - Duration::from_millis(1))
+                .is_none()
+        );
+        assert!(flow.should_attempt(false, settle).is_some());
+
+        // A new content change during settling extends the quiet window.
+        let later = settle + Duration::from_millis(10);
+        let attempt = flow.should_attempt(true, later).expect("change retries");
+        assert_eq!(flow.on_failure(attempt), FailureAction::Defer);
+        assert!(
+            flow.should_attempt(false, later + ERROR_SETTLE_DELAY - Duration::from_millis(1))
+                .is_none()
+        );
+        let show_at = later + ERROR_SETTLE_DELAY;
+        let attempt = flow.should_attempt(false, show_at).expect("settle due");
+        assert_eq!(flow.on_failure(attempt), FailureAction::Show);
+
+        // Once visible, the error stays until a timed retry or a new change.
+        let retry_at = show_at + BROKEN_RETRY_DELAY;
+        assert!(
+            flow.should_attempt(false, retry_at - Duration::from_millis(1))
+                .is_none()
+        );
+        let attempt = flow.should_attempt(false, retry_at).expect("retry due");
+        assert_eq!(flow.on_failure(attempt), FailureAction::Keep);
+        assert!(
+            flow.should_attempt(true, retry_at + Duration::from_millis(5))
+                .is_some()
+        );
+        flow.on_success();
+        assert!(
+            flow.should_attempt(false, retry_at + BROKEN_RETRY_DELAY * 2)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn two_step_editor_write_settles_without_showing_error() {
+        let project = temp_project("two-step");
+        let schema = load_schema(&project).unwrap();
+        let previous = load_all_screens(&project, &schema).unwrap();
+        let screens_dir = project.join("screens");
+        let list_path = screens_dir.join("posts.list.json");
+        let original = fs::read_to_string(&list_path).unwrap();
+        let mut watcher = ScreenWatcher::new(&screens_dir);
+        let mut flow = ReloadFlow::new();
+        let base = Instant::now();
+
+        // Step 1: a truncated write is invalid and must not show a banner yet.
+        fs::write(&list_path, "{\n  \"version\": 1,").unwrap();
+        let changed = watcher.poll().expect("partial write detected");
+        assert!(changed.iter().any(|path| path.ends_with("posts.list.json")));
+        let attempt = flow
+            .should_attempt(!changed.is_empty(), base)
+            .expect("partial write attempts");
+        assert!(load_all_screens(&project, &schema).is_err());
+        assert_eq!(flow.on_failure(attempt), FailureAction::Defer);
+        assert!(
+            previous
+                .iter()
+                .any(|screen| screen.id == "posts.list" && screen.title == "Posts")
+        );
+
+        // Step 2: the final valid content arrives within the settle window.
+        let final_text = original.replace(
+            "\"title\": \"Posts\",",
+            "\"title\": \"Posts after settle\",",
+        );
+        fs::write(&list_path, final_text).unwrap();
+        let changed = watcher.poll().expect("final write detected");
+        let later = base + Duration::from_millis(50);
+        assert!(flow.should_attempt(!changed.is_empty(), later).is_some());
+        let reloaded = load_all_screens(&project, &schema).expect("final screens load");
+        assert!(
+            reloaded
+                .iter()
+                .any(|screen| screen.id == "posts.list" && screen.title == "Posts after settle")
+        );
+        flow.on_success();
+        assert!(
+            flow.should_attempt(false, later + BROKEN_RETRY_DELAY * 3)
+                .is_none()
+        );
+        fs::remove_dir_all(&project).unwrap();
+    }
+
+    #[test]
+    fn broken_screen_shows_error_after_settle_and_recovers_on_retry() {
+        let project = temp_project("retry");
+        let schema = load_schema(&project).unwrap();
+        let previous = load_all_screens(&project, &schema).unwrap();
+        let screens_dir = project.join("screens");
+        let list_path = screens_dir.join("posts.list.json");
+        let original = fs::read_to_string(&list_path).unwrap();
+        let mut watcher = ScreenWatcher::new(&screens_dir);
+        let mut flow = ReloadFlow::new();
+        let base = Instant::now();
+
+        fs::write(&list_path, "{ broken").unwrap();
+        let changed = watcher.poll().expect("broken edit detected");
+        let attempt = flow
+            .should_attempt(!changed.is_empty(), base)
+            .expect("broken edit attempts");
+        assert!(load_all_screens(&project, &schema).is_err());
+        assert_eq!(flow.on_failure(attempt), FailureAction::Defer);
+
+        // The banner appears only after the settling window with no new change.
+        let before_settle = base + ERROR_SETTLE_DELAY - Duration::from_millis(1);
+        assert!(flow.should_attempt(false, before_settle).is_none());
+        let show_at = base + ERROR_SETTLE_DELAY;
+        let attempt = flow.should_attempt(false, show_at).expect("settle due");
+        assert_eq!(flow.on_failure(attempt), FailureAction::Show);
+        assert!(previous.iter().any(|screen| screen.id == "posts.list"));
+
+        // Fix the file without a new watcher poll; the timed retry recovers.
+        let fixed = original.replace("\"title\": \"Posts\",", "\"title\": \"Posts recovered\",");
+        fs::write(&list_path, fixed).unwrap();
+        let retry_at = show_at + BROKEN_RETRY_DELAY;
+        assert!(
+            flow.should_attempt(false, retry_at - Duration::from_millis(1))
+                .is_none()
+        );
+        assert!(flow.should_attempt(false, retry_at).is_some());
+        let reloaded = load_all_screens(&project, &schema).expect("fixed screens load");
+        assert!(
+            reloaded
+                .iter()
+                .any(|screen| screen.id == "posts.list" && screen.title == "Posts recovered")
+        );
+        flow.on_success();
+        assert!(
+            flow.should_attempt(false, retry_at + BROKEN_RETRY_DELAY)
+                .is_none()
+        );
+        fs::remove_dir_all(&project).unwrap();
     }
 }

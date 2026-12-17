@@ -1,0 +1,114 @@
+{
+  "version": 1,
+  "id": "tasks.new",
+  "kind": "new",
+  "resource": "Task",
+  "title": "New Task",
+  "grid": {
+    "cols": 24,
+    "row_height": 32
+  },
+  "nodes": [
+    {
+      "id": "heading-1",
+      "rect": {
+        "x": 1,
+        "y": 0,
+        "w": 15,
+        "h": 2
+      },
+      "kind": "heading",
+      "text": "New Task"
+    },
+    {
+      "id": "field-1",
+      "rect": {
+        "x": 1,
+        "y": 2,
+        "w": 15,
+        "h": 2
+      },
+      "kind": "field",
+      "field": "title"
+    },
+    {
+      "id": "field-2",
+      "rect": {
+        "x": 1,
+        "y": 4,
+        "w": 15,
+        "h": 2
+      },
+      "kind": "field",
+      "field": "phase"
+    },
+    {
+      "id": "field-3",
+      "rect": {
+        "x": 1,
+        "y": 6,
+        "w": 15,
+        "h": 2
+      },
+      "kind": "field",
+      "field": "status"
+    },
+    {
+      "id": "field-4",
+      "rect": {
+        "x": 1,
+        "y": 8,
+        "w": 15,
+        "h": 2
+      },
+      "kind": "field",
+      "field": "priority"
+    },
+    {
+      "id": "field-5",
+      "rect": {
+        "x": 1,
+        "y": 10,
+        "w": 15,
+        "h": 3
+      },
+      "kind": "field",
+      "field": "details"
+    },
+    {
+      "id": "help-1",
+      "rect": {
+        "x": 17,
+        "y": 2,
+        "w": 6,
+        "h": 12
+      },
+      "kind": "text",
+      "text": "Phases:\nShipped 1.0\nVerification\nHot reload\nPerformance\nData and modeling\nBuilder UX\nDistribution\n\nSuggested status: planned, in_progress, blocked, done\nPriority: 1 high, 2 normal, 3 later"
+    },
+    {
+      "id": "save-1",
+      "rect": {
+        "x": 1,
+        "y": 14,
+        "w": 4,
+        "h": 2
+      },
+      "kind": "button",
+      "label": "Save",
+      "action": "save_record"
+    },
+    {
+      "id": "back-1",
+      "rect": {
+        "x": 6,
+        "y": 14,
+        "w": 4,
+        "h": 2
+      },
+      "kind": "button",
+      "label": "Back",
+      "action": "back"
+    }
+  ]
+}

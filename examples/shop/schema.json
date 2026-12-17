@@ -11,7 +11,8 @@
           "required": true,
           "unique": false,
           "searchable": true,
-          "in_list": true
+          "in_list": true,
+          "search_weight": 4.0
         },
         {
           "name": "body",

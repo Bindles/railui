@@ -6,6 +6,15 @@ use serde_json::Value;
 use crate::error::ValidationError;
 
 pub const SYSTEM_FIELDS: [&str; 3] = ["id", "created_at", "updated_at"];
+pub const DEFAULT_SEARCH_WEIGHT: f64 = 1.0;
+
+fn default_search_weight() -> f64 {
+    DEFAULT_SEARCH_WEIGHT
+}
+
+fn is_default_search_weight(weight: &f64) -> bool {
+    *weight == DEFAULT_SEARCH_WEIGHT
+}
 
 const RUST_KEYWORDS: &[&str] = &[
     "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
@@ -82,6 +91,7 @@ pub struct Field {
     pub unique: bool,
     pub searchable: bool,
     pub in_list: bool,
+    pub search_weight: f64,
     pub label: Option<String>,
     pub default: Option<Value>,
 }
@@ -110,6 +120,8 @@ struct FieldDef {
     searchable: bool,
     #[serde(default)]
     in_list: Option<bool>,
+    #[serde(default = "default_search_weight")]
+    search_weight: f64,
     #[serde(default)]
     label: Option<String>,
     #[serde(default)]
@@ -126,6 +138,7 @@ impl<'de> Deserialize<'de> for Field {
             unique: def.unique,
             searchable: def.searchable,
             in_list: def.in_list.unwrap_or_else(|| def.ty.default_in_list()),
+            search_weight: def.search_weight,
             label: def.label,
             default: def.default.filter(|v| !v.is_null()),
         })
@@ -143,6 +156,8 @@ impl Serialize for Field {
             unique: bool,
             searchable: bool,
             in_list: bool,
+            #[serde(skip_serializing_if = "is_default_search_weight")]
+            search_weight: f64,
             #[serde(skip_serializing_if = "Option::is_none")]
             label: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -155,6 +170,7 @@ impl Serialize for Field {
             unique: self.unique,
             searchable: self.searchable,
             in_list: self.in_list,
+            search_weight: self.search_weight,
             label: self.label.as_deref(),
             default: self.default.as_ref(),
         }
@@ -327,6 +343,19 @@ pub fn validate_field(field: &Field, path: &str, errors: &mut Vec<ValidationErro
                 "`searchable` is only valid on text and long_text fields, not {}",
                 field.ty
             ),
+        ));
+    }
+    if !field.search_weight.is_finite() || field.search_weight <= 0.0 {
+        errors.push(ValidationError::new(
+            "RAILUI_FIELD_SEARCH_WEIGHT",
+            format!("{path}.search_weight"),
+            "search_weight must be a finite number greater than 0",
+        ));
+    } else if field.search_weight != DEFAULT_SEARCH_WEIGHT && !field.searchable {
+        errors.push(ValidationError::new(
+            "RAILUI_FIELD_SEARCH_WEIGHT",
+            format!("{path}.search_weight"),
+            "search_weight is only valid on searchable fields",
         ));
     }
     if let Some(label) = &field.label {

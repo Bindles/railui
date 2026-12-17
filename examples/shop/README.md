@@ -29,7 +29,9 @@ screen builder for `posts.list`, `posts.new`, and `posts.edit`.
 
 The running app watches `screens/*.json` by content hash and reloads valid
 edits without a restart, including same-size rewrites. An invalid edit keeps
-the last good screens and shows an error banner.
+the last good screens; a short settling window avoids error flashes from
+quick two-step saves, and a file that stays broken shows an error banner while
+the runtime retries about every 500 ms until it is fixed.
 
 `schema.json`, migrations, Rust code, and `Cargo.toml` changes need a restart.
 Rust hot swap is a roadmap candidate, not part of railui 1.0.

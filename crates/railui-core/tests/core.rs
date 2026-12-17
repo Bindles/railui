@@ -55,6 +55,56 @@ fn schema_rejects_bad_input() {
 }
 
 #[test]
+fn search_weights_default_roundtrip_and_validate() {
+    let default_schema = Schema::from_json_str(SCHEMA).unwrap();
+    assert_eq!(
+        default_schema
+            .resource("Post")
+            .unwrap()
+            .field("title")
+            .unwrap()
+            .search_weight,
+        1.0
+    );
+    assert!(
+        !default_schema
+            .to_json_pretty()
+            .unwrap()
+            .contains("search_weight")
+    );
+
+    let weighted = SCHEMA.replace(
+        "\"name\": \"title\", \"type\": \"text\", \"required\": true, \"searchable\": true",
+        "\"name\": \"title\", \"type\": \"text\", \"required\": true, \"searchable\": true, \"search_weight\": 4",
+    );
+    let schema = Schema::from_json_str(&weighted).unwrap();
+    assert_eq!(
+        schema
+            .resource("Post")
+            .unwrap()
+            .field("title")
+            .unwrap()
+            .search_weight,
+        4.0
+    );
+    let dumped = schema.to_json_pretty().unwrap();
+    assert!(dumped.contains("\"search_weight\": 4.0"), "{dumped}");
+    assert_eq!(Schema::from_json_str(&dumped).unwrap(), schema);
+
+    for bad in [
+        r#"{"version":1,"resources":[{"name":"Post","table":"posts","fields":[{"name":"title","type":"text","searchable":true,"search_weight":0}]}]}"#,
+        r#"{"version":1,"resources":[{"name":"Post","table":"posts","fields":[{"name":"title","type":"text","searchable":true,"search_weight":-2}]}]}"#,
+        r#"{"version":1,"resources":[{"name":"Post","table":"posts","fields":[{"name":"title","type":"text","search_weight":2}]}]}"#,
+    ] {
+        let err = Schema::from_json_str(bad).unwrap_err();
+        assert!(
+            err.iter().any(|e| e.code == "RAILUI_FIELD_SEARCH_WEIGHT"),
+            "{err:?}"
+        );
+    }
+}
+
+#[test]
 fn screen_roundtrip_and_validation() {
     let schema = Schema::from_json_str(SCHEMA).unwrap();
     let json = r#"{

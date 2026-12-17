@@ -19,6 +19,58 @@ pub const STUDIO_MAX_ROWS: i32 = MAX_ROWS;
 pub const STUDIO_ROW_HEIGHT_PX: f32 = 32.0;
 pub const STUDIO_HANDLE_HIT_PX: f32 = 10.0;
 
+/// Keyboard shortcuts supported by the Studio window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StudioShortcut {
+    Save,
+    Undo,
+    Redo,
+    Delete,
+    Escape,
+}
+
+/// Resolve a key press into a Studio shortcut without needing a window.
+///
+/// Key names are matched case-insensitively. Expected names are `"s"`, `"z"`,
+/// `"y"`, `"delete"` (also `"del"`), `"backspace"`, and `"escape"` (also
+/// `"esc"`). When `text_input_focused` is true, only Ctrl+S is intercepted so
+/// inspector text inputs keep their normal Undo, Redo, Delete, Backspace, and
+/// Escape handling. Alt-modified keys and unrelated keys return `None`.
+pub fn resolve_shortcut(
+    key: &str,
+    control: bool,
+    shift: bool,
+    alt: bool,
+    text_input_focused: bool,
+) -> Option<StudioShortcut> {
+    if alt {
+        return None;
+    }
+    let key = key.to_ascii_lowercase();
+    if text_input_focused {
+        return (control && !shift && key == "s").then_some(StudioShortcut::Save);
+    }
+    if control {
+        if shift {
+            return (key == "z").then_some(StudioShortcut::Redo);
+        }
+        return match key.as_str() {
+            "s" => Some(StudioShortcut::Save),
+            "z" => Some(StudioShortcut::Undo),
+            "y" => Some(StudioShortcut::Redo),
+            _ => None,
+        };
+    }
+    if shift {
+        return None;
+    }
+    match key.as_str() {
+        "delete" | "del" | "backspace" => Some(StudioShortcut::Delete),
+        "escape" | "esc" => Some(StudioShortcut::Escape),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PointerPx {
     pub x: f32,
@@ -178,6 +230,8 @@ pub struct StudioState {
     disk_json: String,
     disk_conflict: bool,
     diagnostics: Vec<ValidationError>,
+    last_recovery: Option<String>,
+    recovery_notice: Option<String>,
 }
 
 fn io_err(path: &Path, err: std::io::Error) -> StudioError {
@@ -195,8 +249,42 @@ fn format_errors(errors: &[ValidationError]) -> String {
         .join("; ")
 }
 
+const RECOVERY_VERSION: u32 = 1;
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct RecoveryFile {
+    version: u32,
+    screen_id: String,
+    base_saved_json: String,
+    base_disk_raw: String,
+    screen_json: String,
+}
+
 fn config_path(project_dir: &Path) -> PathBuf {
     project_dir.join(".railui").join("studio.json")
+}
+
+fn safe_recovery_stem(screen_id: &str) -> String {
+    let mut stem = String::with_capacity(screen_id.len());
+    for ch in screen_id.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' || ch == '_' {
+            stem.push(ch);
+        } else {
+            stem.push('_');
+        }
+    }
+    if stem.is_empty() {
+        stem.push_str("screen");
+    }
+    stem
+}
+
+/// Path of the automatic recovery snapshot for a screen.
+pub fn recovery_path_for(project_dir: &Path, screen_id: &str) -> PathBuf {
+    project_dir
+        .join(".railui")
+        .join("recovery")
+        .join(format!("{}.json", safe_recovery_stem(screen_id)))
 }
 
 fn read_last_screen(project_dir: &Path) -> Option<String> {
@@ -344,7 +432,7 @@ impl StudioState {
             message: err.to_string(),
         })?;
         let diagnostics = validate_screen(&schema, &screen).err().unwrap_or_default();
-        let state = Self {
+        let mut state = Self {
             project_dir: project_dir.clone(),
             schema,
             entries,
@@ -360,7 +448,10 @@ impl StudioState {
             disk_json: raw,
             disk_conflict: false,
             diagnostics,
+            last_recovery: None,
+            recovery_notice: None,
         };
+        state.apply_recovery_if_present();
         let _ = write_last_screen(&project_dir, &state.screen.id);
         Ok(state)
     }
@@ -383,6 +474,16 @@ impl StudioState {
 
     pub fn screen_path(&self) -> &Path {
         &self.screen_path
+    }
+
+    /// Recovery snapshot path for the open screen.
+    pub fn recovery_path(&self) -> PathBuf {
+        recovery_path_for(&self.project_dir, &self.screen.id)
+    }
+
+    /// Message set by `open` when unsaved edits were restored.
+    pub fn recovery_notice(&self) -> Option<&str> {
+        self.recovery_notice.as_deref()
     }
 
     pub fn selection(&self) -> Option<&str> {
@@ -435,6 +536,106 @@ impl StudioState {
 
     fn canonical_json(&self) -> String {
         pretty_json(&self.screen).unwrap_or_default()
+    }
+
+    fn remove_recovery_file(&mut self) {
+        let path = self.recovery_path();
+        let _ = fs::remove_file(path);
+        self.last_recovery = None;
+    }
+
+    fn recovery_snapshot(&self) -> Result<(PathBuf, String), StudioError> {
+        let path = self.recovery_path();
+        let snapshot = RecoveryFile {
+            version: RECOVERY_VERSION,
+            screen_id: self.screen.id.clone(),
+            base_saved_json: self.saved_json.clone(),
+            base_disk_raw: self.disk_json.clone(),
+            screen_json: self.canonical_json(),
+        };
+        let mut text =
+            serde_json::to_string_pretty(&snapshot).map_err(|err| StudioError::Json {
+                path: path.clone(),
+                message: err.to_string(),
+            })?;
+        text.push('\n');
+        Ok((path, text))
+    }
+
+    /// Write the current unsaved edits to `.railui/recovery/<screen>.json`.
+    /// Clean screens clear the recovery snapshot and return `Ok(None)`.
+    pub fn write_recovery(&mut self) -> Result<Option<PathBuf>, StudioError> {
+        if !self.is_dirty() {
+            self.remove_recovery_file();
+            return Ok(None);
+        }
+        let (path, text) = self.recovery_snapshot()?;
+        if self.last_recovery.as_deref() == Some(text.as_str()) && path.is_file() {
+            return Ok(Some(path));
+        }
+        write_atomic(&path, text.as_bytes()).map_err(|err| io_err(&path, err))?;
+        self.last_recovery = Some(text);
+        Ok(Some(path))
+    }
+
+    /// Restore a valid recovery snapshot for the current screen if it differs
+    /// from the file on disk. Corrupt, stale, or non-matching snapshots are
+    /// ignored so startup never fails because of recovery data.
+    fn apply_recovery_if_present(&mut self) -> bool {
+        let path = self.recovery_path();
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return false;
+        };
+        let Ok(snapshot) = serde_json::from_str::<RecoveryFile>(&raw) else {
+            return false;
+        };
+        if snapshot.version != RECOVERY_VERSION || snapshot.screen_id != self.screen.id {
+            return false;
+        }
+        let Ok(recovered) = ScreenDoc::from_json_str(&snapshot.screen_json) else {
+            return false;
+        };
+        if recovered.id != self.screen.id || validate_screen(&self.schema, &recovered).is_err() {
+            return false;
+        }
+        let Ok(recovered_json) = pretty_json(&recovered) else {
+            return false;
+        };
+        if recovered_json == snapshot.base_saved_json {
+            // Snapshot carries no edits relative to its own baseline; drop it.
+            let _ = fs::remove_file(&path);
+            self.last_recovery = None;
+            return false;
+        }
+        let Ok(disk_saved_json) = pretty_json(&self.screen) else {
+            return false;
+        };
+        if recovered_json == disk_saved_json {
+            // The snapshot matches the current disk file; it carries no edits.
+            let _ = fs::remove_file(&path);
+            self.last_recovery = None;
+            return false;
+        }
+        let current_raw = self.disk_json.clone();
+        self.screen = recovered;
+        self.saved_json = snapshot.base_saved_json;
+        self.disk_json = snapshot.base_disk_raw;
+        self.disk_conflict = current_raw != self.disk_json;
+        self.selection = None;
+        self.drag = None;
+        self.preview = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.coalesce_key = None;
+        self.refresh_diagnostics();
+        self.last_recovery = Some(raw);
+        self.recovery_notice = Some(if self.disk_conflict {
+            "Recovered unsaved edits, but the file changed on disk. Choose Overwrite or Discard."
+                .to_string()
+        } else {
+            "Recovered unsaved edits.".to_string()
+        });
+        true
     }
 
     fn refresh_diagnostics(&mut self) {
@@ -500,6 +701,8 @@ impl StudioState {
             .ok_or_else(|| StudioError::ScreenNotFound {
                 id: screen_id.to_string(),
             })?;
+        self.remove_recovery_file();
+        self.recovery_notice = None;
         let (screen, raw) = load_validated_screen(&entry.path, &self.schema)?;
         let saved_json = pretty_json(&screen).map_err(|err| StudioError::Json {
             path: entry.path.clone(),
@@ -522,6 +725,7 @@ impl StudioState {
         self.redo_stack.clear();
         self.coalesce_key = None;
         self.refresh_diagnostics();
+        self.apply_recovery_if_present();
         let _ = write_last_screen(&self.project_dir, screen_id);
         Ok(())
     }
@@ -566,6 +770,8 @@ impl StudioState {
             entry.kind = self.screen.kind;
             entry.resource = self.screen.resource.clone();
         }
+        self.remove_recovery_file();
+        self.recovery_notice = None;
         Ok(())
     }
 
@@ -625,6 +831,8 @@ impl StudioState {
         {
             entry.title = self.screen.title.clone();
         }
+        self.remove_recovery_file();
+        self.recovery_notice = None;
         let _ = write_last_screen(&self.project_dir, &self.screen.id);
         Ok(self.screen_path.clone())
     }

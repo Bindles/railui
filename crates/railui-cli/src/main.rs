@@ -1,9 +1,10 @@
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
 use railui_codegen::{
-    CodegenError, GenerateReport, NewProjectOptions, generate_models, generate_resource,
-    resource_from_specs, scaffold_project,
+    CodegenError, GenerateReport, NewProjectOptions, alter_resource_with_weights, generate_models,
+    generate_resource, resource_from_specs_with_weights, scaffold_project,
 };
 use railui_core::{ValidationError, load_all_screens, load_schema};
 use railui_data::{DataError, Repository, run_bench};
@@ -99,10 +100,10 @@ USAGE:
   railui <command> [options]
 
 COMMANDS:
-  new <PATH> [--name <package>] [--framework-path <dir>]
-      Create a new project.
-  generate resource <Name> <field>... [--table <table>] [--project <dir>]
-      Add a resource, migration, screens, and Rust models.
+  new <PATH> [--name <package>] [--framework-path <dir>] [--vendor]
+      Create a new project. --vendor copies framework crates into the project.
+  generate resource <Name> <field>... [--table <table>] [--alter] [--project <dir>]
+      Add a resource, migration, screens, and Rust models. --alter adds fields to an existing resource.
   generate [--project <dir>]
       Regenerate Rust models from schema.json.
   dev [--project <dir>] [--release]
@@ -119,7 +120,7 @@ COMMANDS:
       Run the SQLite benchmark and print JSON timings.
 
 Field spec:
-  <name>:<type>[:required][:unique][:searchable][:in_list|:no_list][:default=<json>]
+  <name>:<type>[:required][:unique][:searchable][:in_list|:no_list][:weight=<n>][:default=<json>]
 
 Exit codes:
   0 success | 1 validation/user error | 2 usage error | 3 environment or I/O error
@@ -269,6 +270,7 @@ fn project_from_flag(args: &[String]) -> Result<(PathBuf, bool), CliError> {
 fn cmd_new(args: &[String]) -> Result<i32, CliError> {
     let mut name: Option<String> = None;
     let mut framework_path: Option<PathBuf> = None;
+    let mut self_contained = false;
     let mut positionals: Vec<String> = Vec::new();
     let mut index = 0;
     while index < args.len() {
@@ -282,6 +284,7 @@ fn cmd_new(args: &[String]) -> Result<i32, CliError> {
                     "--framework-path",
                 )?));
             }
+            "--vendor" => self_contained = true,
             other if other.starts_with('-') => {
                 return Err(CliError::Usage(format!(
                     "unknown option `{other}` for `railui new`"
@@ -293,7 +296,8 @@ fn cmd_new(args: &[String]) -> Result<i32, CliError> {
     }
     if positionals.len() != 1 {
         return Err(CliError::Usage(
-            "usage: railui new <PATH> [--name <package>] [--framework-path <dir>]".to_string(),
+            "usage: railui new <PATH> [--name <package>] [--framework-path <dir>] [--vendor]"
+                .to_string(),
         ));
     }
     let raw_path = &positionals[0];
@@ -304,6 +308,7 @@ fn cmd_new(args: &[String]) -> Result<i32, CliError> {
         name: package,
         dir: target.clone(),
         framework_root: framework,
+        self_contained,
     })
     .map_err(codegen_error)?;
     print_report(&report);
@@ -314,6 +319,7 @@ fn cmd_new(args: &[String]) -> Result<i32, CliError> {
 fn cmd_generate(args: &[String]) -> Result<i32, CliError> {
     let mut project = PathBuf::from(".");
     let mut table: Option<String> = None;
+    let mut alter = false;
     let mut positionals: Vec<String> = Vec::new();
     let mut index = 0;
     while index < args.len() {
@@ -321,6 +327,7 @@ fn cmd_generate(args: &[String]) -> Result<i32, CliError> {
         match arg.as_str() {
             "--project" => project = PathBuf::from(take_value(args, &mut index, "--project")?),
             "--table" => table = Some(take_value(args, &mut index, "--table")?),
+            "--alter" => alter = true,
             other if other.starts_with('-') => {
                 return Err(CliError::Usage(format!(
                     "unknown option `{other}` for `railui generate`"
@@ -337,6 +344,11 @@ fn cmd_generate(args: &[String]) -> Result<i32, CliError> {
                 "option `--table` is only valid with `generate resource`".to_string(),
             ));
         }
+        if alter {
+            return Err(CliError::Usage(
+                "option `--alter` is only valid with `generate resource`".to_string(),
+            ));
+        }
         let schema =
             load_schema(&project).map_err(|e| core_errors("could not load schema.json", e))?;
         let report = generate_models(&project, &schema).map_err(codegen_error)?;
@@ -351,7 +363,8 @@ fn cmd_generate(args: &[String]) -> Result<i32, CliError> {
     }
     if positionals.len() < 2 {
         return Err(CliError::Usage(
-            "usage: railui generate resource <Name> <field>... [--table <table>]".to_string(),
+            "usage: railui generate resource <Name> <field>... [--table <table>] [--alter]"
+                .to_string(),
         ));
     }
     if positionals.len() < 3 {
@@ -361,8 +374,13 @@ fn cmd_generate(args: &[String]) -> Result<i32, CliError> {
     }
     let name = &positionals[1];
     let specs = &positionals[2..];
-    let resource = resource_from_specs(name, table.as_deref(), specs).map_err(codegen_error)?;
-    let report = generate_resource(&project, resource).map_err(codegen_error)?;
+    let (resource, explicit_weights) =
+        resource_from_specs_with_weights(name, table.as_deref(), specs).map_err(codegen_error)?;
+    let report = if alter {
+        alter_resource_with_weights(&project, resource, &explicit_weights).map_err(codegen_error)?
+    } else {
+        generate_resource(&project, resource).map_err(codegen_error)?
+    };
     print_report(&report);
     Ok(EXIT_OK)
 }
@@ -372,6 +390,15 @@ fn cmd_dev(args: &[String]) -> Result<i32, CliError> {
     let schema = load_schema(&project).map_err(|e| core_errors("could not load schema.json", e))?;
     let report = generate_models(&project, &schema).map_err(codegen_error)?;
     print_report(&report);
+    {
+        let mut out = std::io::stdout();
+        let _ = writeln!(out, "dev: screens/*.json reload live without restart.");
+        let _ = writeln!(
+            out,
+            "dev: schema.json, migrations, Rust code, and Cargo.toml changes need a restart (stop and rerun `railui dev`)."
+        );
+        let _ = out.flush();
+    }
     let mut command = Command::new("cargo");
     command.arg("run");
     if release {

@@ -269,9 +269,12 @@ is static and does not run queries or actions.
   redraws. The target reload time is under 200 ms after the write; see
   [limitations.md](limitations.md) and [performance.md](performance.md) for
   what is measured.
-- An invalid change keeps the last good screens and shows an error banner
-  with the file and message. One broken file blocks reload of all screens.
-  Fix the file to recover; the watcher retries after the next content change.
+- An invalid change keeps the last good screens. An 80 ms settling window
+  defers the error banner so a quick two-step editor save can finish without
+  flashing an error. If the file stays invalid, the banner shows with the file
+  and message; while it is visible, the runtime retries about every 500 ms and
+  on content changes without clearing form, save, or action messages. One
+  broken file blocks reload of all screens; fix the file to recover.
 - If the active screen is removed, the runtime falls back to the first
   resource's list screen, or an empty welcome page.
 - `schema.json` changes are not hot-reloaded. Restart the app.

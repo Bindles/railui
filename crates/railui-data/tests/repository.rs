@@ -445,6 +445,7 @@ fn unknown_resources_and_bad_identifiers_are_rejected() {
                 unique: false,
                 searchable: false,
                 in_list: true,
+                search_weight: 1.0,
                 label: None,
                 default: None,
             }],
@@ -480,4 +481,11 @@ fn fts_query_builder_is_safe() {
         sql::build_fts_query("naïve-café"),
         Some("\"naïve\"* \"café\"*".to_string())
     );
+    assert!(sql::contains_cjk("東京"));
+    assert!(sql::contains_cjk("한글"));
+    assert!(!sql::contains_cjk("naïve-café"));
+    let cjk = sql::parse_search("东京塔").unwrap();
+    assert_eq!(sql::render_trigram_query(&cjk), "\"东京塔\"");
+    assert!(sql::trigram_eligible(&cjk));
+    assert!(!sql::trigram_eligible(&sql::parse_search("东京").unwrap()));
 }

@@ -15,12 +15,22 @@ CREATE VIRTUAL TABLE "railui_fts_posts" USING fts5(
   tokenize='unicode61 remove_diacritics 2'
 );
 
+-- CJK/substring search index. Trigram tokens match 3+ character substrings.
+CREATE VIRTUAL TABLE "railui_fts_posts_cjk" USING fts5(
+  "title", "body",
+  content='posts', content_rowid='id',
+  tokenize='trigram remove_diacritics 2'
+);
+
 CREATE TRIGGER "railui_ai_posts" AFTER INSERT ON "posts" BEGIN
   INSERT INTO "railui_fts_posts"(rowid, "title", "body") VALUES (new."id", new."title", new."body");
+  INSERT INTO "railui_fts_posts_cjk"(rowid, "title", "body") VALUES (new."id", new."title", new."body");
 END;
 
 CREATE TRIGGER "railui_ad_posts" AFTER DELETE ON "posts" BEGIN
   INSERT INTO "railui_fts_posts"("railui_fts_posts", rowid, "title", "body")
+  VALUES ('delete', old."id", old."title", old."body");
+  INSERT INTO "railui_fts_posts_cjk"("railui_fts_posts_cjk", rowid, "title", "body")
   VALUES ('delete', old."id", old."title", old."body");
 END;
 
@@ -28,4 +38,7 @@ CREATE TRIGGER "railui_au_posts" AFTER UPDATE ON "posts" BEGIN
   INSERT INTO "railui_fts_posts"("railui_fts_posts", rowid, "title", "body")
   VALUES ('delete', old."id", old."title", old."body");
   INSERT INTO "railui_fts_posts"(rowid, "title", "body") VALUES (new."id", new."title", new."body");
+  INSERT INTO "railui_fts_posts_cjk"("railui_fts_posts_cjk", rowid, "title", "body")
+  VALUES ('delete', old."id", old."title", old."body");
+  INSERT INTO "railui_fts_posts_cjk"(rowid, "title", "body") VALUES (new."id", new."title", new."body");
 END;

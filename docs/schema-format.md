@@ -23,7 +23,8 @@ railui writes this form when it updates the file.
           "required": true,
           "unique": false,
           "searchable": true,
-          "in_list": true
+          "in_list": true,
+          "search_weight": 4.0
         },
         {
           "name": "body",
@@ -84,6 +85,7 @@ A field object has these keys:
 | `required` | boolean | `false` | The value must be present and, for text, not blank. |
 | `unique` | boolean | `false` | No two rows may share the same value. |
 | `searchable` | boolean | `false` | Include the field in the FTS5 search index. Only `text` and `long_text`. |
+| `search_weight` | number | `1.0` | Relevance weight for a searchable field in weighted BM25 ranking. Must be finite and greater than `0`; omitted when it is the default. |
 | `in_list` | boolean | `true`, except `false` for `long_text` | Show the field in the default table columns. |
 | `label` | string | omitted | Display label. Must not be blank if set. Defaults to a title-cased field name. |
 | `default` | JSON | omitted | Default value for new rows. Must match the field type. |
@@ -160,27 +162,44 @@ use stable codes and print as `error[CODE] path: message`. Common codes:
 | `RAILUI_FIELD_RESERVED` | Field uses `id`, `created_at`, `updated_at`, or a Rust keyword. |
 | `RAILUI_FIELD_DUPLICATE` | Duplicate field name. |
 | `RAILUI_FIELD_SEARCHABLE` | `searchable` is set on a non-text field. |
+| `RAILUI_FIELD_SEARCH_WEIGHT` | `search_weight` is not a finite positive number, or a non-default value is set on a non-searchable field. |
 | `RAILUI_FIELD_DEFAULT` | Default value does not match the field type. |
 | `RAILUI_FIELD_LABEL` | Label is blank. |
 
 `railui generate resource` validates the whole new schema before it writes
 any resource files.
 
+`railui generate resource ... --alter` adds these alter codes:
+
+| Code | Cause |
+|---|---|
+| `RAILUI_ALTER_DROP_FIELD` | Removing an existing field; write a table-rebuild migration and update screens instead. |
+| `RAILUI_ALTER_UNSUPPORTED_FIELD` | Changing `type`, `required`, or `default` on an existing field; write a hand-written migration. |
+| `RAILUI_ALTER_REQUIRED_DEFAULT` | Adding a required field without a `:default=<json>` value. |
+| `RAILUI_ALTER_UNIQUE_DEFAULT` | Adding a unique field with a non-null default; existing rows would all get the same value. |
+| `RAILUI_TABLE_IMMUTABLE` | Changing the table of an existing resource. |
+| `RAILUI_RESOURCE_NOT_FOUND` | Using `--alter` for a resource that is not in `schema.json`. |
+
 ## CLI field spec
 
 ```text
-railui generate resource <Name> <field>... [--table <table>] [--project <dir>]
+railui generate resource <Name> <field>... [--table <table>] [--alter] [--project <dir>]
 ```
 
 Field spec grammar:
 
 ```text
-<name>:<type>[:required][:unique][:searchable][:in_list|:no_list][:default=<json>]
+<name>:<type>[:required][:unique][:searchable][:in_list|:no_list][:weight=<n>][:default=<json>]
 ```
 
 Modifiers may be omitted. `:required` marks the field required; absent means
-optional. `:in_list` and `:no_list` set table visibility. `label` has no CLI
-modifier; edit it in `schema.json`.
+optional. `:in_list` and `:no_list` set table visibility. `:weight=<n>` sets
+`search_weight` on a `:searchable` field. `label` has no CLI modifier; edit it
+in `schema.json`. With `--alter`, pass the full desired field list for the
+existing resource; new required fields need `:default=<json>` so SQLite can
+fill existing rows, and new unique fields cannot have a non-null default. See
+[cli.md](cli.md#altering-an-existing-resource) for supported and refused
+changes.
 
 Example:
 
@@ -196,18 +215,40 @@ railui generate resource Post \
 - **Add a resource:** run `railui generate resource ...`. It adds the resource,
   writes the next migration, creates missing default screens, and regenerates
   the models.
-- **Add or change a field on an existing resource:** edit `schema.json` by
-  hand, add a new SQL migration, run `railui generate`, update the screens if
-  needed, and restart the app. railui 1.0 does not generate field-edit
-  migrations.
+- **Add or change fields on an existing resource:** run
+  `railui generate resource <Name> <field>... --alter` with the full desired
+  field list. It adds fields, adds or drops unique indexes, rebuilds or drops
+  both FTS5 search tables and triggers when searchable fields change, updates
+  `in_list` schema settings, preserves existing labels, and keeps an existing
+  non-default `search_weight` when `:weight=` is omitted (an explicit
+  `:weight=1` resets it to default), and leaves screens untouched. Changing a
+  weight alone updates `schema.json` without a migration. It writes the next `NNNN_alter_<table>.sql` migration when the
+  database changes and regenerates models. New required fields need a default;
+  new unique fields cannot have a non-null default; making an existing field
+  unique requires distinct stored values. Existing fields cannot change
+  `type`, `required`, or `default`, and fields cannot be removed by the
+  generator; those changes need a hand-written table-rebuild migration.
+  Changing the table is also refused.
 - **Change a label only:** edit `schema.json` and restart the runtime. No
-  migration or model change is needed.
+  migration or model change is needed. `--alter` preserves a stored label when
+  the CLI spec has no label (CLI specs never set labels).
 - **Running `railui generate`:** validates `schema.json` and rewrites
   `src/generated/models.rs` and `src/generated/mod.rs` only when bytes change.
   It does not touch migrations or screens.
 
 Hot reload applies to screen files only. A changed `schema.json` needs a
 restart.
+
+## Search and ranking
+
+Searchable fields create two FTS5 tables: a `unicode61` prefix index for
+normal text and a `trigram` index for CJK substring search. With an active
+search and no explicit column sort, results use weighted BM25 in searchable
+field order, then `id DESC`. Field `search_weight` values control that order;
+explicit column sorts still win. Queries with one- or two-character CJK terms,
+and databases created before the trigram table existed, use a bound-parameter
+substring scan. See [search.md](search.md) for the query routing, why the two
+indexes exist, and the remaining limits.
 
 ## Generated models
 

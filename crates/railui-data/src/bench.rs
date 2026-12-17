@@ -18,6 +18,8 @@ pub struct BenchReport {
     pub min_ms: f64,
     pub max_ms: f64,
     pub samples_ms: Vec<f64>,
+    pub terms: Vec<String>,
+    pub broad_prefix: Vec<bool>,
 }
 
 fn bench_schema() -> Schema {
@@ -34,6 +36,7 @@ fn bench_schema() -> Schema {
                     unique: false,
                     searchable: true,
                     in_list: true,
+                    search_weight: 1.0,
                     label: None,
                     default: None,
                 },
@@ -44,6 +47,7 @@ fn bench_schema() -> Schema {
                     unique: false,
                     searchable: true,
                     in_list: false,
+                    search_weight: 1.0,
                     label: None,
                     default: None,
                 },
@@ -54,6 +58,7 @@ fn bench_schema() -> Schema {
                     unique: false,
                     searchable: false,
                     in_list: true,
+                    search_weight: 1.0,
                     label: None,
                     default: Some(serde_json::Value::Bool(false)),
                 },
@@ -108,6 +113,11 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 
 fn rounded(value: f64) -> f64 {
     (value * 1000.0).round() / 1000.0
+}
+
+fn bench_term(index: usize) -> (String, bool) {
+    let number = (index * 13) % 97;
+    (format!("topic{number}"), (1..=9).contains(&number))
 }
 
 pub fn run_bench(rows: usize, queries: usize) -> Result<BenchReport, DataError> {
@@ -165,8 +175,12 @@ fn run_bench_inner(
     }
 
     let mut samples = Vec::with_capacity(queries);
+    let mut terms = Vec::with_capacity(queries);
+    let mut broad_prefix = Vec::with_capacity(queries);
     for q in 0..queries {
-        let term = format!("topic{}", (q * 13) % 97);
+        let (term, broad) = bench_term(q);
+        terms.push(term.clone());
+        broad_prefix.push(broad);
         let started = Instant::now();
         let result = repo.list(
             "Post",
@@ -199,5 +213,7 @@ fn run_bench_inner(
         min_ms: rounded(min),
         max_ms: rounded(max),
         samples_ms: samples,
+        terms,
+        broad_prefix,
     })
 }
