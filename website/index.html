@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>railui · native CRUD apps in Rust, with live screens and Studio</title>
+<meta name="description" content="A Rails-like native desktop framework for internal CRUD apps: schema and code generation, local SQLite, relations, soft delete and trash, weighted FTS5 search with CJK support, freeform Studio screens and schema editing, Rust actions, and content-hash live screen reload.">
+<meta name="author" content="Bindles">
+<meta name="theme-color" content="#f4f1e9">
+<link rel="canonical" href="https://bindles.github.io/railui.html">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='16' fill='%2314212a'/%3E%3Crect x='8' y='9' width='16' height='3' rx='1.5' fill='%23f4f1e9'/%3E%3Crect x='8' y='15' width='10' height='3' rx='1.5' fill='%238fd0ad'/%3E%3Crect x='8' y='21' width='13' height='3' rx='1.5' fill='%23f4f1e9'/%3E%3C/svg%3E">
+<meta property="og:type" content="website">
+<meta property="og:title" content="railui · native CRUD apps in Rust, with live screens and Studio">
+<meta property="og:description" content="Schema to native CRUD app: local SQLite, relations, soft delete and trash, weighted CJK search, freeform Studio with schema editing, and live screen reload.">
+<meta property="og:url" content="https://bindles.github.io/railui.html">
+<meta property="og:image" content="https://bindles.github.io/img/railui-runtime-list.png">
+<meta property="og:image:width" content="1240">
+<meta property="og:image:height" content="800">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="railui.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+  <a class="brand" href="./"><span class="mark"></span>railui <small>v1.0.0 + post-1.0</small></a>
+  <nav class="topnav" aria-label="Main">
+    <a href="demo.html">Live demo</a>
+    <a href="how-and-why.html">How &amp; why</a>
+    <a href="blog.html">Blog</a>
+    <a href="#screenshots">Screenshots</a>
+    <a href="#docs">Docs</a>
+    <a class="nav-cta" href="https://github.com/Bindles/railui">GitHub</a>
+  </nav>
+</div></header>
+<main>
+<section class="wrap hero">
+  <div>
+    <p class="eyebrow">Native desktop framework · Rust + GPUI · Linux · Apache-2.0</p>
+    <h1>Write a resource once. Get a <em>native</em> CRUD app.</h1>
+    <p class="lede"><strong>railui</strong> is a Rails-like native desktop framework for internal CRUD apps. Define resources in JSON and get a local SQLite table plus working list, new, and edit screens. Add relations, trash and restore, weighted CJK search, and a visual Studio that edits screens and schema through the same code generator as the CLI. Layout is freeform. Logic is Rust. No browser, no webview.</p>
+    <div class="actions">
+      <a class="btn blue" href="demo.html">Try the live demo →</a>
+      <a class="btn ghost" href="how-and-why.html">How &amp; why</a>
+      <a class="btn ghost" href="https://github.com/Bindles/railui">View source</a>
+      <a class="btn ghost" href="https://github.com/Bindles/railui/releases/tag/v1.0.0">Release v1.0.0</a>
+    </div>
+    <div class="pills">
+      <span class="pill green">170 tests passing</span>
+      <span class="pill blue">7 crates</span>
+      <span class="pill">SQLite + FTS5</span>
+      <span class="pill">24-column Studio</span>
+      <span class="pill">No webview</span>
+    </div>
+  </div>
+  <figure class="shot">
+    <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span class="url">roadmap · tasks.list</span><span class="tag">NATIVE GPUI · 1240×800</span></div>
+    <img src="img/railui-runtime-list.png" width="1240" height="800" alt="The railui native runtime showing the Tasklist / Roadmap list screen with a sidebar, search input, New Task button, and a table of seeded roadmap tasks.">
+    <figcaption><b>The generated runtime.</b> railui's own roadmap example, backed by local SQLite and drawn natively with GPUI 0.3.0.</figcaption>
+  </figure>
+</section>
+
+<div class="wrap">
+  <div class="stats">
+    <div class="stat"><b>7 crates</b><span>one workspace · schema to Studio to CLI</span></div>
+    <div class="stat"><b>170 tests</b><span>workspace tests passing on the current checkout</span></div>
+    <div class="stat"><b>19 / 27</b><span>post-1.0 roadmap candidates done · 2 partial</span></div>
+    <div class="stat"><b>0</b><span>browser or webview dependencies at runtime</span></div>
+  </div>
+</div>
+
+<section class="wrap section" id="what">
+  <div class="head">
+    <div><p class="kicker">What it is</p><h2>The Rails loop, compiled to a native window.</h2></div>
+    <p>Define data once. railui writes the migration, SQLite access, typed models, and screens. Open Studio to edit layout, resources, fields, or a resource table, and watch the running app pick up valid screen edits without a restart.</p>
+  </div>
+  <div class="grid-3">
+    <article class="card"><span class="n">01 · Schema + codegen</span><h3>One schema file. Working screens.</h3><p>Define resources and fields in <code>schema.json</code>. <code>railui generate resource</code> adds a migration, typed Rust models, and default list, new, and edit screens. Additive field edits use <code>--alter</code>; Studio's <b>Rename table</b> moves screen ids/files and writes a rename migration.</p></article>
+    <article class="card"><span class="n">02 · Local SQLite</span><h3>One file. No server.</h3><p>Each project uses <code>railui.db</code> on your machine. Checksummed migrations, field validation, unique checks, FTS5 search, sorting, paging, and foreign-key checks are built in. Single user by design.</p></article>
+    <article class="card"><span class="n">03 · Relations</span><h3>Single-valued links that hold.</h3><p>Add an integer field with <code>references=&lt;Resource&gt;</code> and optional <code>display=&lt;field&gt;</code>. Generated migrations add a SQLite <code>REFERENCES</code> constraint and index. Writes reject missing targets, deletes refuse referenced rows, and list tables show the joined display value.</p></article>
+    <article class="card"><span class="n">04 · Soft delete + trash</span><h3>Delete keeps a way back.</h3><p>Opt in with <code>soft_delete: true</code> or <code>--soft-delete</code>. The migration adds <code>deleted_at</code>/<code>restored_at</code> and rebuilds unique indexes as partial indexes. The runtime gets a Trash toggle, Restore, and permanent purge confirmation.</p></article>
+    <article class="card"><span class="n">05 · Freeform Studio</span><h3>Lay out screens on a grid.</h3><p>A separate builder for the 24-column × 32 px grid: add, select, move, resize, duplicate, undo, redo, save atomically, and resolve external-edit conflicts. The Schema panel creates screens/resources/fields and renames tables through codegen, with recovery snapshots and a dirty-close prompt.</p></article>
+    <article class="card"><span class="n">06 · Search + live reload</span><h3>Weighted search. Live screens.</h3><p>Searchable fields carry <code>search_weight</code> for weighted BM25, and generated migrations create both <code>unicode61</code> and <code>trigram</code> FTS5 indexes for CJK substring search. The runtime watches <code>screens/*.json</code> by 64-bit content hash every 100 ms.</p></article>
+  </div>
+  <div class="links">
+    <a class="btn small" href="how-and-why.html">Read how and why →</a>
+    <a class="btn small ghost" href="https://github.com/Bindles/railui/blob/main/docs/relations.md">Relations docs</a>
+    <a class="btn small ghost" href="https://github.com/Bindles/railui/blob/main/docs/soft-delete.md">Soft delete docs</a>
+    <a class="btn small ghost" href="https://github.com/Bindles/railui/blob/main/docs/studio.md">Studio guide</a>
+    <a class="btn small ghost" href="https://github.com/Bindles/railui/blob/main/docs/search.md">Search design</a>
+  </div>
+</section>
+
+<section class="wrap section tight" id="demo">
+  <div class="demo-banner">
+    <div class="demo-banner-head">
+      <div>
+        <p class="kicker">Live interactive demo</p>
+        <h3>Try the runtime and Studio in your browser.</h3>
+        <p>A faithful browser simulation of the native app. Create, edit, search, sort, relate, trash, and restore Posts; then open Studio to drag nodes, inspect properties, and preview the schema dialogs. Everything stays in this page.</p>
+      </div>
+      <a class="btn blue" href="demo.html">Open full-screen demo →</a>
+    </div>
+    <div class="demo-embed">
+      <iframe src="demo.html" title="railui live interactive demo" loading="lazy"></iframe>
+    </div>
+    <div class="demo-points">
+      <span>Runtime CRUD</span><span>Relations</span><span>Validation</span><span>Soft delete + trash</span>
+      <span>Weighted search + CJK</span><span>Studio drag/resize</span><span>Schema dialogs</span><span>In-memory only</span>
+    </div>
+  </div>
+</section>
+
+<section class="wrap section tight" id="screenshots">
+  <div class="head">
+    <div><p class="kicker">Screenshots of the real app</p><h2>Native windows, captured on Linux.</h2></div>
+    <p>These PNGs come from the built runtime and Studio binaries running as X11 clients under Xwayland in isolated headless Sway sessions. The browser demo above is a web simulation; these are the real GPUI screens.</p>
+  </div>
+  <div class="gallery">
+    <figure class="shot wide">
+      <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span class="url">railui-studio · posts.list — schema panel</span><span class="tag">STUDIO · 1400×900</span></div>
+      <img src="img/studio-selected-1400x900.png" width="1400" height="900" alt="Railui Studio showing the Screens list with New, Rename, and Delete buttons, the Schema panel with + Resource, + Field, and Rename table, the component palette, canvas, and Search inspector." loading="lazy">
+      <figcaption><b>Studio with the Schema panel.</b> Screens, resources, fields, and their table name are visible on the left. The selected Search node shows resize handles on the 24-column grid, and the inspector edits its placeholder.</figcaption>
+    </figure>
+    <figure class="shot">
+      <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span class="url">railui-studio · New resource dialog</span><span class="tag">STUDIO · 1400×900</span></div>
+      <img src="img/studio-new-resource-1400x900.png" width="1400" height="900" alt="Studio New resource dialog with fields for resource name, optional table, first field name, and a click-to-cycle type button." loading="lazy">
+      <figcaption><b>+ Resource.</b> Resource name, optional table, first field, and type. It writes <code>schema.json</code>, a create migration, default screens, and Rust models through the CLI code generator.</figcaption>
+    </figure>
+    <figure class="shot">
+      <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span class="url">railui-studio · Add field dialog</span><span class="tag">STUDIO · 1400×900</span></div>
+      <img src="img/studio-add-field-1400x900.png" width="1400" height="900" alt="Studio Add field dialog with field name, optional default, type button, and Required, Unique, In list, and Searchable flag buttons." loading="lazy">
+      <figcaption><b>+ Field.</b> Type, default, and Required/Unique/Searchable/In list flags. Validation matches the CLI: required fields on existing tables need a default; new unique fields cannot use a non-null default.</figcaption>
+    </figure>
+    <figure class="shot">
+      <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span class="url">railui-studio · Rename table dialog</span><span class="tag">STUDIO · 1400×900</span></div>
+      <img src="img/studio-rename-table-1400x900.png" width="1400" height="900" alt="Studio Rename table dialog explaining that screen files and ids move to the new table name and a migration renames the SQLite table, indexes, triggers, and FTS objects." loading="lazy">
+      <figcaption><b>Rename table.</b> A real rename path: screen ids/files move to the new table name and a migration drops old generated indexes, triggers, and FTS objects, runs <code>ALTER TABLE</code>, and recreates them while keeping rows.</figcaption>
+    </figure>
+    <figure class="shot">
+      <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span class="url">railui-studio · New screen dialog</span><span class="tag">STUDIO · 1400×900</span></div>
+      <img src="img/studio-new-screen-1400x900.png" width="1400" height="900" alt="Studio New screen dialog listing the missing default screen Post — new screen." loading="lazy">
+      <figcaption><b>New screen.</b> Lists every missing default list/new/edit screen and writes the chosen one from the same default-screen renderer as the CLI.</figcaption>
+    </figure>
+    <figure class="shot">
+      <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span class="url">railui-studio · external conflict</span><span class="tag">STUDIO · 1400×900</span></div>
+      <img src="img/studio-conflict-1400x900.png" width="1400" height="900" alt="Studio conflict state showing an Unsaved badge, red status message File changed on disk. Choose Overwrite or Discard., and the Overwrite and Discard buttons." loading="lazy">
+      <figcaption><b>Conflict, not silent loss.</b> A dirty screen plus an external file edit shows Overwrite or Discard. Unsaved edits also write recovery snapshots under <code>.railui/recovery/</code>.</figcaption>
+    </figure>
+    <figure class="shot">
+      <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span class="url">railui · tasks.edit — generated form</span><span class="tag">RUNTIME · 1240×800</span></div>
+      <img src="img/runtime-edit-1240x800.png" width="1240" height="800" alt="Railui runtime edit form for a seeded roadmap task, with title, phase, status, priority, details, and Save, Mark Done, Reopen, Delete, and Back buttons." loading="lazy">
+      <figcaption><b>Generated edit screen.</b> A seeded roadmap task loads in a native form with custom async Mark Done and Reopen actions next to Save, Delete, and Back.</figcaption>
+    </figure>
+    <figure class="shot">
+      <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span class="url">railui · tasks.new — validation</span><span class="tag">RUNTIME · 1240×800</span></div>
+      <img src="img/runtime-error-1240x800.png" width="1240" height="800" alt="Railui runtime validation error state with a red banner saying Please fix the highlighted fields and inline Title is required and Phase is required messages." loading="lazy">
+      <figcaption><b>Validation blocks bad saves.</b> Saving with empty required fields keeps the form open, shows a red banner, and puts each field error in its label row.</figcaption>
+    </figure>
+    <figure class="shot">
+      <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span class="url">railui · new task — clean form</span><span class="tag">RUNTIME · 1240×800</span></div>
+      <img src="img/runtime-new-1240x800.png" width="1240" height="800" alt="Railui runtime New Task form with empty Title and Phase fields, default status planned, priority 2, Details text area, and Save and Back buttons." loading="lazy">
+      <figcaption><b>Generated new screen.</b> Defaults from the schema are filled in, labels are readable, and Save/Back sit in a clean row.</figcaption>
+    </figure>
+    <figure class="shot">
+      <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span class="url">railui-studio · dirty close prompt</span><span class="tag">STUDIO · 1400×900</span></div>
+      <img src="img/studio-close-prompt-1400x900.png" width="1400" height="900" alt="Studio dimmed behind an Unsaved changes dialog asking Save changes to posts.list before closing with Save & Close, Discard & Close, and Cancel buttons." loading="lazy">
+      <figcaption><b>Close guard.</b> Closing a dirty Studio window opens the Save &amp; Close / Discard &amp; Close / Cancel prompt. Escape cancels.</figcaption>
+    </figure>
+  </div>
+  <p style="margin-top:16px;font-size:13px"><a href="https://github.com/Bindles/railui/tree/main/docs/screenshots">See all screenshots and captures</a> · <a href="https://github.com/Bindles/railui/blob/main/docs/visual-review.md">Read the visual review</a></p>
+</section>
+
+<section class="wrap section tight">
+  <div class="head">
+    <div><p class="kicker">Post-1.0 progress</p><h2>The core loop grew up after launch.</h2></div>
+    <p>19 of 27 roadmap candidates are done as of 2026-12-18, with 2 more partially done. The seeded tasklist has 36 tasks: 28 done (9 shipped milestones + 19 candidates) and 8 planned.</p>
+  </div>
+  <div class="grid-2">
+    <article class="card"><span class="n">Data and modeling</span><h3>Relations, joins, and trash.</h3><p>Single-valued relations add constraints, indexes, joined display values, and reference checks. Soft delete adds nullable timestamp columns, partial unique indexes, trash list/get/restore/purge, and runtime Trash + Restore UI. Additive field migrations handle new fields, unique/searchable changes, and enabling soft delete.</p></article>
+    <article class="card"><span class="n">Search</span><h3>Weights, CJK trigrams, fallback.</h3><p><code>search_weight</code> orders results by weighted BM25 unless a column sort is active. New migrations create a <code>unicode61</code> index and a <code>trigram</code> index; 3+ character CJK terms use trigrams, while short terms and old databases use a safe bound-parameter fallback scan.</p></article>
+    <article class="card"><span class="n">Builder UX</span><h3>Studio edits screens and schema.</h3><p>New/Rename/Delete screens, + Resource, + Field, and Rename table all use the same codegen pipeline as the CLI. Schema writes require a clean screen and unchanged <code>schema.json</code>; partial failures reload state; table rename moves default screen files/ids and preserves rows and search data through its migration.</p></article>
+    <article class="card"><span class="n">Dev loop + verification</span><h3>Measured, with limits written down.</h3><p>Content-hash reload settles two-step saves, retries broken files, and shows a restart notice on live <code>schema.json</code> edits. Cold start measured under 300 ms; reloads under 200 ms on the test host; search median about 4.1 ms over 100,000 rows, with CJK fallback latency still unmeasured.</p></article>
+  </div>
+  <div class="links">
+    <a class="btn small" href="blog.html">Read the post-1.0 field notes →</a>
+    <a class="btn small ghost" href="https://github.com/Bindles/railui/blob/main/docs/ROADMAP.md">Roadmap</a>
+    <a class="btn small ghost" href="https://github.com/Bindles/railui/blob/main/CHANGELOG.md">Changelog</a>
+  </div>
+</section>
+
+<section class="wrap section tight">
+  <div class="columns">
+    <div class="copy">
+      <p class="kicker">How it fits together</p>
+      <h2>Schema to Studio to a native window.</h2>
+      <p>railui keeps the source of truth in plain files you can read and diff: <code>schema.json</code>, <code>screens/*.json</code>, <code>migrations/*.sql</code>, and Rust generated models. The runtime and Studio both load and validate those same files.</p>
+      <ul>
+        <li><strong>Core:</strong> schema and screen documents, validation, grid math, loaders, atomic writes.</li>
+        <li><strong>Data:</strong> SQLite migrations, CRUD, relations, soft delete/trash, FTS5 search, sorting, paging, benchmark.</li>
+        <li><strong>Codegen:</strong> project template, resource generator, additive/rename/soft-delete migrations, default screens, models.</li>
+        <li><strong>Runtime:</strong> native GPUI shell, CRUD actions, custom Rust actions, live screen watcher.</li>
+        <li><strong>Studio:</strong> separate builder binary with pure testable state and a GPUI window.</li>
+        <li><strong>CLI + UI:</strong> the <code>railui</code> command and the pinned GPUI wrapper/theme/widgets.</li>
+      </ul>
+      <div class="links">
+        <a class="btn small blue" href="how-and-why.html">How and why, in depth →</a>
+        <a class="btn small ghost" href="https://github.com/Bindles/railui/blob/main/docs/architecture.md">Architecture doc</a>
+      </div>
+    </div>
+    <div class="terminal">
+      <div class="term-head"><span class="dots"><i></i><i></i><i></i></span><span>~/railui</span><span></span></div>
+      <pre><span class="p">$</span> <span class="c">cargo build -p railui-cli</span>
+<span class="p">$</span> <span class="c">railui new /tmp/railui-shop --framework-path "$PWD"</span>
+<span class="p">$</span> <span class="c">cd /tmp/railui-shop</span>
+<span class="p">$</span> <span class="c">railui generate resource Post \</span>
+<span class="c">    title:text:required:searchable:weight=4 \</span>
+<span class="c">    body:long_text:searchable published:boolean:default=false</span>
+<span class="p">$</span> <span class="c">railui generate resource Category name:text:required:unique</span>
+<span class="p">$</span> <span class="c">railui generate resource Post title:text:required:searchable \</span>
+<span class="c">    category:integer:references=Category:display=name --alter</span>
+<span class="p">$</span> <span class="c">railui dev</span>
+<span class="n"># native window opens on the Posts list</span>
+<span class="p">$</span> <span class="c">railui studio --screen posts.list</span>
+<span class="n"># save a screen; the running app reloads valid edits</span>
+<span class="ok">170 tests · Apache-2.0 · local SQLite · no webview</span></pre>
+    </div>
+  </div>
+</section>
+
+<section class="wrap section tight">
+  <div class="status">
+    <p class="kicker">Honest status</p>
+    <h2>1.0 is useful and early. Here is the edge.</h2>
+    <ul class="status-grid">
+      <li><strong>Platform:</strong> Linux only. Wayland is tested; X11 passes an isolated Xwayland smoke plus Studio X11 captures. A native Xorg desktop is unverified.</li>
+      <li><strong>Input + a11y:</strong> the accessibility audit records gaps. IME, clipboard, focus traversal, date picker, and screen-reader behavior remain unverified. Studio shortcuts cover Save, Undo/Redo, Delete, and Escape; runtime keyboard-only CRUD is incomplete.</li>
+      <li><strong>Performance:</strong> idle memory misses the 100 MB target (about 183 MiB RSS on the test host). Cold start measured under 300 ms with cache eviction; valid reloads under 200 ms on one host; search median about 4.1 ms over 100,000 rows on the normal Latin path. Scroll pacing and the 30 ms save target remain unproven.</li>
+      <li><strong>Data model:</strong> single-user local SQLite only: no auth, multi-user, sync, server, or web access. Relations are single-valued many-to-one; no many-to-many or cascades. There is no audit log or retention policy for trash.</li>
+      <li><strong>Schema editing:</strong> Studio adds resources/fields and renames a table, but does not delete resources or fields, change field type/required/default, edit relations/soft-delete/search weights, add extra screen ids, or run migrations. Run <code>railui migrate</code> and restart after schema changes.</li>
+      <li><strong>Packaging:</strong> source builds and a Linux x86_64 release tarball; no crates.io publication, installer, or auto-update. <code>railui new --vendor</code> creates a self-contained project template, and apps find their project folder from the executable or its ancestors.</li>
+    </ul>
+    <p class="more">Read the full <a href="https://github.com/Bindles/railui/blob/main/docs/limitations.md">limitations</a> and <a href="https://github.com/Bindles/railui/blob/main/docs/performance.md">performance notes</a> before using railui for real data.</p>
+  </div>
+</section>
+
+<section class="wrap section tight" id="docs">
+  <div class="head">
+    <div><p class="kicker">Documentation</p><h2>Everything is written down.</h2></div>
+    <p>Start with the quick start, then read the design notes for the parts you rely on. The docs name what is verified, what is measured, and what remains unverified.</p>
+  </div>
+  <div class="grid-3">
+    <article class="card"><span class="n">Start</span><h3><a href="https://github.com/Bindles/railui/blob/main/docs/quickstart.md">Quick start</a></h3><p>Build the CLI, create a project outside the checkout, generate resources, open the app, and edit screens in Studio.</p></article>
+    <article class="card"><span class="n">Author</span><h3><a href="https://github.com/Bindles/railui/blob/main/docs/cli.md">CLI reference</a></h3><p>Every command and flag: <code>new</code>, <code>generate resource</code>, <code>dev</code>, <code>studio</code>, <code>migrate</code>, <code>build</code>, <code>doctor</code>, <code>bench</code>.</p></article>
+    <article class="card"><span class="n">Model</span><h3><a href="https://github.com/Bindles/railui/blob/main/docs/schema-format.md">Schema format</a></h3><p>Resources, fields, types, defaults, search weights, relation metadata, and soft-delete settings.</p></article>
+    <article class="card"><span class="n">Builder</span><h3><a href="https://github.com/Bindles/railui/blob/main/docs/studio.md">Studio guide</a></h3><p>Grid rules, inspector, keyboard shortcuts, recovery, conflicts, screens, schema dialogs, and table renames.</p></article>
+    <article class="card"><span class="n">Runtime</span><h3><a href="https://github.com/Bindles/railui/blob/main/docs/screen-format.md">Screen format</a></h3><p>The JSON shape for list/new/edit screens, node kinds, layout rectangles, and actions.</p></article>
+    <article class="card"><span class="n">Design</span><h3><a href="how-and-why.html">How and why</a></h3><p>Why the framework exists, how the pieces work, and the tradeoffs behind the design.</p></article>
+  </div>
+</section>
+</main>
+<footer class="foot"><div class="wrap">
+  <span>Built by <a href="https://github.com/Bindles">Bindles</a> · railui 1.0.0 + post-1.0 waves · Apache-2.0</span>
+  <span><a href="demo.html">Live demo</a> · <a href="how-and-why.html">How &amp; why</a> · <a href="blog.html">Blog</a> · <a href="https://github.com/Bindles/railui">GitHub</a> · <a href="https://github.com/Bindles/railui/releases/tag/v1.0.0">Release</a> · <a href="./">Project map</a></span>
+</div></footer>
+</body>
+</html>

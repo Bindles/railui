@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use railui_core::{Field, FieldType, Resource};
+use railui_core::{Field, FieldType, Resource, relation_display_key};
 use railui_data::{FieldError, FieldErrorCode, Record};
 use serde_json::{Map, Number, Value};
 
@@ -180,6 +180,13 @@ pub fn form_to_record(resource: &Resource, form: &FormValues) -> Result<Record, 
     }
 }
 
+/// True when a stored record is in the trash (`deleted_at` is set).
+pub fn record_is_trashed(record: &Record) -> bool {
+    record.get("deleted_at").is_some_and(|value| {
+        !value.is_null() && value.as_str().map_or(true, |text| !text.is_empty())
+    })
+}
+
 /// Format a stored value for list cells.
 pub fn display_value(field: &Field, value: Option<&Value>) -> String {
     match value {
@@ -208,6 +215,27 @@ pub fn display_value(field: &Field, value: Option<&Value>) -> String {
         Some(Value::Number(number)) => number.to_string(),
         Some(other) => other.to_string(),
     }
+}
+
+/// Format a field's value for list cells, using joined relation display data
+/// when present and falling back to `#id` or `—`.
+pub fn display_record_value(field: &Field, record: &Record) -> String {
+    if field.references.is_some() {
+        if let Some(Value::String(display)) = record.get(&relation_display_key(&field.name)) {
+            if !display.trim().is_empty() {
+                return display.clone();
+            }
+        }
+        let id = record.get(&field.name);
+        if id.is_some_and(|value| !value.is_null()) {
+            let raw = display_value(field, id);
+            if !raw.is_empty() && raw != "—" {
+                return format!("#{raw}");
+            }
+        }
+        return "—".to_string();
+    }
+    display_value(field, record.get(&field.name))
 }
 
 /// Two-click delete confirmation: the first call arms, the second confirms.

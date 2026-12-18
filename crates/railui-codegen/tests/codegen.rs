@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use railui_codegen::*;
-use railui_core::{FieldType, load_all_screens, load_schema, validate_screen};
+use railui_core::{FieldType, Schema, load_all_screens, load_schema, validate_screen};
 use tempfile::tempdir;
 
 fn scaffold(root: &Path, name: &str) -> NewProjectOptions {
@@ -357,8 +357,13 @@ fn migration_sql_has_table_indexes_fts_and_triggers() {
         name: "Post".into(),
         table: "posts".into(),
         fields,
+        soft_delete: false,
     };
-    let sql = render_migration(&resource);
+    let schema = Schema {
+        version: 1,
+        resources: vec![resource.clone()],
+    };
+    let sql = render_migration(&schema, &resource);
     assert!(sql.starts_with(MIGRATION_HEADER));
     assert!(sql.contains("CREATE TABLE \"posts\" ("));
     assert!(sql.contains("\"id\" INTEGER PRIMARY KEY AUTOINCREMENT"));
@@ -394,8 +399,13 @@ fn migration_sql_has_table_indexes_fts_and_triggers() {
         name: "Tag".into(),
         table: "tags".into(),
         fields: parse_field_specs(&["slug:text:unique".to_string()]).unwrap(),
+        soft_delete: false,
     };
-    let sql = render_migration(&resource);
+    let schema = Schema {
+        version: 1,
+        resources: vec![resource.clone()],
+    };
+    let sql = render_migration(&schema, &resource);
     assert!(sql.contains("CREATE UNIQUE INDEX \"railui_uq_tags_slug\" ON \"tags\" (\"slug\");"));
     assert!(!sql.contains("fts5"));
     assert!(!sql.contains("TRIGGER"));
@@ -419,6 +429,7 @@ fn models_render_types_and_are_deterministic() {
         name: "Item".into(),
         table: "items".into(),
         fields,
+        soft_delete: false,
     };
     generate_resource(root, resource).unwrap();
     let schema = load_schema(root).unwrap();
@@ -799,6 +810,277 @@ fn alter_resource_rejects_destructive_or_storage_changes_without_writing() {
 }
 
 #[test]
+fn field_specs_parse_relations_and_reject_bad_modifiers() {
+    let fields = parse_field_specs(&[
+        "author:integer:references=Author:display=name".into(),
+        "editor:integer:display=email:references=Author:required".into(),
+        "reviewer:integer:references=Author".into(),
+    ])
+    .unwrap();
+    assert_eq!(fields[0].references.as_deref(), Some("Author"));
+    assert_eq!(fields[0].display_field.as_deref(), Some("name"));
+    assert_eq!(fields[1].references.as_deref(), Some("Author"));
+    assert_eq!(fields[1].display_field.as_deref(), Some("email"));
+    assert!(fields[1].required);
+    assert_eq!(fields[2].references.as_deref(), Some("Author"));
+    assert_eq!(fields[2].display_field, None);
+
+    for spec in [
+        "author:integer:references=Author:references=Other",
+        "author:integer:display=name:display=title",
+        "author:integer:references=",
+        "author:integer:display=",
+        "author:integer:references=:required",
+        "author:integer:display=:required",
+    ] {
+        let err = parse_field_specs(&[spec.into()]).unwrap_err();
+        assert!(
+            err.iter().any(|e| e.code == "RAILUI_FIELD_SPEC"),
+            "{spec}: {err:?}"
+        );
+    }
+    for spec in [
+        "author:text:references=Author",
+        "author:integer:display=name",
+        "author:integer:references=lowercase",
+        "author:integer:references=Author:display=Bad-Name",
+    ] {
+        let err = parse_field_specs(&[spec.into()]).unwrap_err();
+        assert!(
+            err.iter().any(|e| e.code == "RAILUI_FIELD_REFERENCES"),
+            "{spec}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn migration_renders_foreign_keys_relation_indexes_and_model_types() {
+    let author =
+        resource_from_specs("Author", Some("writers"), &["name:text:required".into()]).unwrap();
+    let specs = vec![
+        "title:text:required".to_string(),
+        "author:integer:required:references=Author:display=name".to_string(),
+        "editor:integer:references=Author".to_string(),
+    ];
+    let post = resource_from_specs("Post", None, &specs).unwrap();
+    let schema = Schema {
+        version: 1,
+        resources: vec![author, post.clone()],
+    };
+    let sql = render_migration(&schema, &post);
+    assert!(sql.contains("\"author\" INTEGER NOT NULL REFERENCES \"writers\"(\"id\")"));
+    assert!(sql.contains("\"editor\" INTEGER REFERENCES \"writers\"(\"id\")"));
+    assert!(sql.contains("CREATE INDEX \"railui_ix_posts_author\" ON \"posts\" (\"author\");"));
+    assert!(sql.contains("CREATE INDEX \"railui_ix_posts_editor\" ON \"posts\" (\"editor\");"));
+    let models = render_models(&schema);
+    assert!(models.contains("    pub author: i64,"), "{models}");
+    assert!(models.contains("    pub editor: Option<i64>,"), "{models}");
+}
+
+#[test]
+fn alter_adds_optional_relation_and_preserves_or_refuses_changes() {
+    let tmp = tempdir().unwrap();
+    let opts = scaffold(tmp.path(), "shop");
+    let root = &opts.dir;
+    generate_resource(
+        root,
+        resource_from_specs(
+            "Author",
+            None,
+            &["name:text:required".into(), "email:text".into()],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    generate_resource(
+        root,
+        resource_from_specs("Post", None, &["title:text:required".into()]).unwrap(),
+    )
+    .unwrap();
+
+    let specs = vec![
+        "title:text:required".to_string(),
+        "editor:integer:references=Author:display=name".to_string(),
+    ];
+    let report = alter_resource(root, resource_from_specs("Post", None, &specs).unwrap()).unwrap();
+    let migration = root.join("migrations/0003_alter_posts.sql");
+    assert!(report.created.contains(&migration), "{report:?}");
+    let sql = fs::read_to_string(&migration).unwrap();
+    assert!(sql.contains(
+        "ALTER TABLE \"posts\" ADD COLUMN \"editor\" INTEGER REFERENCES \"authors\"(\"id\");"
+    ));
+    assert!(sql.contains("CREATE INDEX \"railui_ix_posts_editor\" ON \"posts\" (\"editor\");"));
+    let schema = load_schema(root).unwrap();
+    let editor = schema.resource("Post").unwrap().field("editor").unwrap();
+    assert_eq!(editor.references.as_deref(), Some("Author"));
+    assert_eq!(editor.display_field.as_deref(), Some("name"));
+    let models = fs::read_to_string(root.join("src/generated/models.rs")).unwrap();
+    assert!(models.contains("    pub editor: Option<i64>,"), "{models}");
+
+    // Omitting relation modifiers preserves stored metadata and is a no-op.
+    let omitted = vec![
+        "title:text:required".to_string(),
+        "editor:integer".to_string(),
+    ];
+    let repeat =
+        alter_resource(root, resource_from_specs("Post", None, &omitted).unwrap()).unwrap();
+    assert!(repeat.created.is_empty(), "{repeat:?}");
+    assert!(repeat.updated.is_empty(), "{repeat:?}");
+    let schema = load_schema(root).unwrap();
+    let editor = schema.resource("Post").unwrap().field("editor").unwrap();
+    assert_eq!(editor.references.as_deref(), Some("Author"));
+    assert_eq!(editor.display_field.as_deref(), Some("name"));
+
+    // A display_field-only change updates schema.json without a migration.
+    let display_specs = vec![
+        "title:text:required".to_string(),
+        "editor:integer:references=Author:display=email".to_string(),
+    ];
+    let display_report = alter_resource(
+        root,
+        resource_from_specs("Post", None, &display_specs).unwrap(),
+    )
+    .unwrap();
+    assert!(display_report.created.is_empty(), "{display_report:?}");
+    let schema = load_schema(root).unwrap();
+    let editor = schema.resource("Post").unwrap().field("editor").unwrap();
+    assert_eq!(editor.references.as_deref(), Some("Author"));
+    assert_eq!(editor.display_field.as_deref(), Some("email"));
+
+    // Changing references on an existing field is refused without writes.
+    generate_resource(
+        root,
+        resource_from_specs("Writer", None, &["name:text:required".into()]).unwrap(),
+    )
+    .unwrap();
+    let schema_before = fs::read(root.join("schema.json")).unwrap();
+    let migrations_before = fs::read_dir(root.join("migrations")).unwrap().count();
+    let changed = vec![
+        "title:text:required".to_string(),
+        "editor:integer:references=Writer:display=name".to_string(),
+    ];
+    let err =
+        alter_resource(root, resource_from_specs("Post", None, &changed).unwrap()).unwrap_err();
+    assert!(validation_codes(err).contains(&"RAILUI_ALTER_UNSUPPORTED_FIELD".to_string()));
+    assert_eq!(fs::read(root.join("schema.json")).unwrap(), schema_before);
+    assert_eq!(
+        fs::read_dir(root.join("migrations")).unwrap().count(),
+        migrations_before
+    );
+
+    for extra in [
+        "reviewer:integer:required:references=Author:display=name".to_string(),
+        "reviewer:integer:references=Author:display=name:default=1".to_string(),
+    ] {
+        let mut with_new = vec![
+            "title:text:required".to_string(),
+            "editor:integer:references=Author:display=email".to_string(),
+        ];
+        with_new.push(extra.clone());
+        let err = alter_resource(root, resource_from_specs("Post", None, &with_new).unwrap())
+            .unwrap_err();
+        assert!(
+            validation_codes(err).contains(&"RAILUI_ALTER_RELATION_ADD".to_string()),
+            "{extra}"
+        );
+    }
+    assert_eq!(fs::read(root.join("schema.json")).unwrap(), schema_before);
+    assert_eq!(
+        fs::read_dir(root.join("migrations")).unwrap().count(),
+        migrations_before
+    );
+}
+
+#[test]
+fn alter_display_only_change_inherits_references_and_rejects_plain_integer() {
+    let tmp = tempdir().unwrap();
+    let opts = scaffold(tmp.path(), "shop");
+    let root = &opts.dir;
+    generate_resource(
+        root,
+        resource_from_specs(
+            "Author",
+            None,
+            &["name:text:required".into(), "email:text".into()],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    generate_resource(
+        root,
+        resource_from_specs(
+            "Post",
+            None,
+            &[
+                "title:text:required".into(),
+                "author:integer:references=Author:display=name".into(),
+            ],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let migrations_before = fs::read_dir(root.join("migrations")).unwrap().count();
+
+    // Omitting :references= on an existing relation is allowed and inherits
+    // the stored target; only display_field changes in schema.json.
+    let display_specs = vec![
+        "title:text:required".to_string(),
+        "author:integer:display=email".to_string(),
+    ];
+    let (resource, weights) =
+        resource_from_specs_for_alter_with_weights("Post", None, &display_specs).unwrap();
+    let report = alter_resource_with_weights(root, resource, &weights).unwrap();
+    assert!(report.created.is_empty(), "{report:?}");
+    assert_eq!(
+        fs::read_dir(root.join("migrations")).unwrap().count(),
+        migrations_before
+    );
+    let schema = load_schema(root).unwrap();
+    let author = schema.resource("Post").unwrap().field("author").unwrap();
+    assert_eq!(author.references.as_deref(), Some("Author"));
+    assert_eq!(author.display_field.as_deref(), Some("email"));
+
+    // A plain integer or a new field cannot set display_field without
+    // references, even with --alter.
+    generate_resource(
+        root,
+        resource_from_specs(
+            "Note",
+            None,
+            &["body:text:required".into(), "author:integer".into()],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let schema_before = fs::read(root.join("schema.json")).unwrap();
+    let migrations_before = fs::read_dir(root.join("migrations")).unwrap().count();
+    for specs in [
+        vec![
+            "body:text:required".to_string(),
+            "author:integer:display=email".to_string(),
+        ],
+        vec![
+            "body:text:required".to_string(),
+            "author:integer".to_string(),
+            "reviewer:integer:display=email".to_string(),
+        ],
+    ] {
+        let (resource, weights) =
+            resource_from_specs_for_alter_with_weights("Note", None, &specs).unwrap();
+        let err = alter_resource_with_weights(root, resource, &weights).unwrap_err();
+        assert!(
+            validation_codes(err).contains(&"RAILUI_FIELD_REFERENCES".to_string()),
+            "{specs:?}"
+        );
+        assert_eq!(fs::read(root.join("schema.json")).unwrap(), schema_before);
+        assert_eq!(
+            fs::read_dir(root.join("migrations")).unwrap().count(),
+            migrations_before
+        );
+    }
+}
+
+#[test]
 fn custom_table_override_is_reported_by_resource_from_specs() {
     let resource = resource_from_specs(
         "Category",
@@ -808,4 +1090,152 @@ fn custom_table_override_is_reported_by_resource_from_specs() {
     .unwrap();
     assert_eq!(resource.table, "categories");
     assert_eq!(default_table_for("Post"), "posts");
+}
+
+#[test]
+fn soft_delete_migration_and_models_add_trash_columns_and_partial_indexes() {
+    let specs = vec![
+        "title:text:required:unique:searchable".to_string(),
+        "slug:text:unique".to_string(),
+    ];
+    let mut resource = resource_from_specs("Post", None, &specs).unwrap();
+    resource.soft_delete = true;
+    let schema = Schema {
+        version: 1,
+        resources: vec![resource.clone()],
+    };
+    let sql = render_migration(&schema, &resource);
+    assert!(sql.contains("  \"deleted_at\" TEXT,\n"), "{sql}");
+    assert!(sql.contains("  \"restored_at\" TEXT\n"), "{sql}");
+    assert!(
+        sql.contains(
+            "CREATE UNIQUE INDEX \"railui_uq_posts_title\" ON \"posts\" (\"title\") WHERE \"deleted_at\" IS NULL;"
+        ),
+        "{sql}"
+    );
+    assert!(
+        sql.contains(
+            "CREATE UNIQUE INDEX \"railui_uq_posts_slug\" ON \"posts\" (\"slug\") WHERE \"deleted_at\" IS NULL;"
+        ),
+        "{sql}"
+    );
+    assert!(sql.contains("CREATE VIRTUAL TABLE \"railui_fts_posts\""));
+    let models = render_models(&schema);
+    assert!(
+        models.contains("    pub deleted_at: Option<String>,\n"),
+        "{models}"
+    );
+    assert!(
+        models.contains("    pub restored_at: Option<String>,\n"),
+        "{models}"
+    );
+
+    // Non-soft resources keep the existing migration and model shape.
+    let plain = resource_from_specs("Post", None, &specs).unwrap();
+    let plain_schema = Schema {
+        version: 1,
+        resources: vec![plain.clone()],
+    };
+    let plain_sql = render_migration(&plain_schema, &plain);
+    assert!(!plain_sql.contains("deleted_at"), "{plain_sql}");
+    assert!(
+        plain_sql
+            .contains("CREATE UNIQUE INDEX \"railui_uq_posts_title\" ON \"posts\" (\"title\");"),
+        "{plain_sql}"
+    );
+    assert!(!render_models(&plain_schema).contains("deleted_at"));
+}
+
+#[test]
+fn alter_enables_soft_delete_and_preserves_it_when_omitted() {
+    let tmp = tempdir().unwrap();
+    let opts = scaffold(tmp.path(), "shop");
+    let root = &opts.dir;
+    let base_specs = vec![
+        "title:text:required:unique:searchable".to_string(),
+        "slug:text:unique".to_string(),
+    ];
+    generate_resource(
+        root,
+        resource_from_specs("Post", None, &base_specs).unwrap(),
+    )
+    .unwrap();
+    let create_sql = fs::read_to_string(root.join("migrations/0001_create_posts.sql")).unwrap();
+    assert!(!create_sql.contains("deleted_at"), "{create_sql}");
+
+    let enabling_specs = vec![
+        "title:text:required:unique:searchable".to_string(),
+        "slug:text:unique".to_string(),
+        "code:text:unique".to_string(),
+    ];
+    let mut enabling = resource_from_specs("Post", None, &enabling_specs).unwrap();
+    enabling.soft_delete = true;
+    let report = alter_resource(root, enabling).unwrap();
+    let migration = root.join("migrations/0002_alter_posts.sql");
+    assert!(report.created.contains(&migration), "{report:?}");
+    let sql = fs::read_to_string(&migration).unwrap();
+    assert!(
+        sql.contains("ALTER TABLE \"posts\" ADD COLUMN \"code\" TEXT;\n"),
+        "{sql}"
+    );
+    assert!(
+        sql.contains("ALTER TABLE \"posts\" ADD COLUMN \"deleted_at\" TEXT;\n"),
+        "{sql}"
+    );
+    assert!(
+        sql.contains("ALTER TABLE \"posts\" ADD COLUMN \"restored_at\" TEXT;\n"),
+        "{sql}"
+    );
+    assert!(
+        sql.contains("DROP INDEX IF EXISTS \"railui_uq_posts_title\";"),
+        "{sql}"
+    );
+    assert!(
+        sql.contains("DROP INDEX IF EXISTS \"railui_uq_posts_slug\";"),
+        "{sql}"
+    );
+    assert!(
+        sql.contains("CREATE UNIQUE INDEX \"railui_uq_posts_title\" ON \"posts\" (\"title\") WHERE \"deleted_at\" IS NULL;"),
+        "{sql}"
+    );
+    assert!(
+        sql.contains("CREATE UNIQUE INDEX \"railui_uq_posts_slug\" ON \"posts\" (\"slug\") WHERE \"deleted_at\" IS NULL;"),
+        "{sql}"
+    );
+    assert!(
+        sql.contains("CREATE UNIQUE INDEX \"railui_uq_posts_code\" ON \"posts\" (\"code\") WHERE \"deleted_at\" IS NULL;"),
+        "{sql}"
+    );
+    assert_eq!(
+        sql.matches("WHERE \"deleted_at\" IS NULL").count(),
+        3,
+        "{sql}"
+    );
+    let schema = load_schema(root).unwrap();
+    assert!(schema.resource("Post").unwrap().soft_delete);
+    let models = fs::read_to_string(root.join("src/generated/models.rs")).unwrap();
+    assert!(
+        models.contains("    pub deleted_at: Option<String>,"),
+        "{models}"
+    );
+    assert!(
+        models.contains("    pub restored_at: Option<String>,"),
+        "{models}"
+    );
+
+    // Omitting soft delete (default false) preserves the existing setting and
+    // produces no migration or schema change.
+    let omitted = resource_from_specs("Post", None, &enabling_specs).unwrap();
+    assert!(!omitted.soft_delete);
+    let repeat = alter_resource(root, omitted).unwrap();
+    assert!(repeat.created.is_empty(), "{repeat:?}");
+    assert!(repeat.updated.is_empty(), "{repeat:?}");
+    assert!(
+        load_schema(root)
+            .unwrap()
+            .resource("Post")
+            .unwrap()
+            .soft_delete
+    );
+    assert!(!root.join("migrations/0003_alter_posts.sql").exists());
 }

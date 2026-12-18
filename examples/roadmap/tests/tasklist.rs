@@ -373,9 +373,12 @@ fn seed_migrations_cover_full_roadmap_and_search() {
             "Timing harness",
             "Field edit migrations",
             "Async custom actions",
+            "Relations and joins",
             "True cold start",
             "Search tail spikes",
             "Search ranking and CJK",
+            "Soft delete and audit",
+            "Studio screen editing",
         ] {
             let row = all
                 .rows
@@ -383,10 +386,12 @@ fn seed_migrations_cover_full_roadmap_and_search() {
                 .find(|row| row.get("title").and_then(Value::as_str) == Some(title))
                 .unwrap_or_else(|| panic!("missing task `{title}`"));
             assert_eq!(row.get("status"), Some(&json!("done")), "{title}");
+            let details = row
+                .get("details")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             assert!(
-                row.get("details")
-                    .and_then(Value::as_str)
-                    .is_some_and(|details| details.contains("Done 2026-12-17:")),
+                details.contains("Done 2026-12-17:") || details.contains("Done 2026-12-18:"),
                 "{title} should carry a done note"
             );
         }
@@ -425,8 +430,8 @@ fn seed_migrations_cover_full_roadmap_and_search() {
     assert!(apply_report.missing_files.is_empty());
     assert_eq!(all.total, 36);
     assert_eq!(all.rows.len(), 36);
-    assert_eq!(done_count, 25);
-    assert_eq!(planned_count, 11);
+    assert_eq!(done_count, 28);
+    assert_eq!(planned_count, 8);
     let expected_phases = BTreeMap::from([
         ("Shipped 1.0".to_string(), 9),
         ("Verification".to_string(), 6),
@@ -442,8 +447,8 @@ fn seed_migrations_cover_full_roadmap_and_search() {
         ("Verification".to_string(), 5),
         ("Hot reload".to_string(), 2),
         ("Performance".to_string(), 2),
-        ("Data and modeling".to_string(), 3),
-        ("Builder UX".to_string(), 1),
+        ("Data and modeling".to_string(), 5),
+        ("Builder UX".to_string(), 2),
         ("Distribution".to_string(), 3),
     ]);
     assert_eq!(done_by_phase, expected_done_by_phase);

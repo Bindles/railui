@@ -6,6 +6,7 @@ license = "Apache-2.0"
 description = "Freeform drag-and-drop screen builder for railui"
 
 [dependencies]
+railui-codegen = { path = "../railui-codegen" }
 railui-core = { path = "../railui-core" }
 railui-ui = { path = "../railui-ui" }
 serde = { version = "1", features = ["derive"] }
@@ -13,4 +14,5 @@ serde_json = "1"
 thiserror = "2"
 
 [dev-dependencies]
+railui-data = { path = "../railui-data" }
 tempfile = "3"

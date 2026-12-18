@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use railui_core::{NodeBody, NodeKind};
+use railui_core::{NodeBody, NodeKind, ScreenKind};
 use railui_ui::gpui::{
     AnyElement, App, Context, Entity, IntoElement, KeystrokeEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollHandle, Styled, Subscription, Task,
@@ -18,7 +18,7 @@ use railui_ui::{
 use crate::canvas;
 use crate::panels;
 use crate::state::{
-    CanvasMetrics, DiskStatus, PointerPx, StudioError, StudioShortcut, StudioState,
+    CanvasMetrics, DiskStatus, FieldDraft, PointerPx, StudioError, StudioShortcut, StudioState,
     resolve_shortcut,
 };
 
@@ -53,11 +53,47 @@ struct InspectorControls {
     _subscriptions: Vec<Subscription>,
 }
 
+#[derive(Clone)]
+enum StudioDialog {
+    NewScreen,
+    RenameScreen {
+        input: Entity<InputState>,
+    },
+    DeleteScreen,
+    NewResource {
+        name: Entity<InputState>,
+        table: Entity<InputState>,
+        field_name: Entity<InputState>,
+        draft: FieldDraft,
+    },
+    AddField {
+        resource: String,
+        name: Entity<InputState>,
+        default_value: Entity<InputState>,
+        draft: FieldDraft,
+    },
+    RenameTable {
+        resource: String,
+        current_table: String,
+        input: Entity<InputState>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum FieldFlag {
+    Required,
+    Unique,
+    Searchable,
+    InList,
+}
+
 pub(crate) struct StudioApp {
     state: StudioState,
     theme: Theme,
     status: Option<String>,
     inspector: Option<InspectorControls>,
+    dialog: Option<StudioDialog>,
+    dialog_error: Option<String>,
     scroll: ScrollHandle,
     started: Instant,
     first_frame_logged: bool,
@@ -107,6 +143,17 @@ fn parse_columns(value: &str) -> Option<Vec<String>> {
     }
 }
 
+fn studio_error_message(err: &StudioError) -> String {
+    match err {
+        StudioError::Validation(errors) => format_errors(errors),
+        _ => err.to_string(),
+    }
+}
+
+fn flag_label(name: &str, enabled: bool) -> String {
+    format!("{name}: {}", if enabled { "On" } else { "Off" })
+}
+
 fn input_block(label: &str, state: &Entity<InputState>, theme: Theme) -> AnyElement {
     div()
         .w_full()
@@ -152,6 +199,8 @@ impl StudioApp {
             theme: Theme::DARK,
             status: initial_status,
             inspector: None,
+            dialog: None,
+            dialog_error: None,
             scroll: ScrollHandle::new(),
             started,
             first_frame_logged: false,
@@ -228,6 +277,13 @@ impl StudioApp {
             cx.stop_propagation();
             if keystroke.key.eq_ignore_ascii_case("escape") && !keystroke.modifiers.alt {
                 self.on_close_cancel(cx);
+            }
+            return;
+        }
+        if self.dialog.is_some() {
+            if keystroke.key.eq_ignore_ascii_case("escape") && !keystroke.modifiers.alt {
+                cx.stop_propagation();
+                self.close_dialog(cx);
             }
             return;
         }
@@ -754,6 +810,303 @@ impl StudioApp {
         cx.notify();
     }
 
+    fn close_dialog(&mut self, cx: &mut Context<Self>) {
+        self.dialog = None;
+        self.dialog_error = None;
+        cx.notify();
+    }
+
+    fn open_new_screen_dialog(&mut self, cx: &mut Context<Self>) {
+        self.dialog = Some(StudioDialog::NewScreen);
+        self.dialog_error = None;
+        self.status = None;
+        cx.notify();
+    }
+
+    fn open_rename_screen_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.state.screen().title.clone();
+        let input = new_input(window, cx, &title, "Screen title");
+        self.dialog = Some(StudioDialog::RenameScreen { input });
+        self.dialog_error = None;
+        self.status = None;
+        cx.notify();
+    }
+
+    fn open_delete_screen_dialog(&mut self, cx: &mut Context<Self>) {
+        self.dialog = Some(StudioDialog::DeleteScreen);
+        self.dialog_error = None;
+        self.status = None;
+        cx.notify();
+    }
+
+    fn open_new_resource_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = new_input(window, cx, "", "Resource name, e.g. Category");
+        let table = new_input(window, cx, "", "Table name (optional)");
+        let field_name = new_input(window, cx, "name", "First field name");
+        self.dialog = Some(StudioDialog::NewResource {
+            name,
+            table,
+            field_name,
+            draft: FieldDraft::new("name", railui_core::FieldType::Text),
+        });
+        self.dialog_error = None;
+        self.status = None;
+        cx.notify();
+    }
+
+    fn open_add_field_dialog(
+        &mut self,
+        resource: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = new_input(window, cx, "", "Field name");
+        let default_value = new_input(window, cx, "", "Default (optional)");
+        self.dialog = Some(StudioDialog::AddField {
+            resource,
+            name,
+            default_value,
+            draft: FieldDraft::new("", railui_core::FieldType::Text),
+        });
+        self.dialog_error = None;
+        self.status = None;
+        cx.notify();
+    }
+
+    fn open_rename_table_dialog(
+        &mut self,
+        resource: String,
+        current_table: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = new_input(window, cx, &current_table, "New table name");
+        self.dialog = Some(StudioDialog::RenameTable {
+            resource,
+            current_table,
+            input,
+        });
+        self.dialog_error = None;
+        self.status = None;
+        cx.notify();
+    }
+
+    fn cycle_field_type(&mut self, cx: &mut Context<Self>) {
+        match &mut self.dialog {
+            Some(StudioDialog::NewResource { draft, .. })
+            | Some(StudioDialog::AddField { draft, .. }) => {
+                draft.cycle_type();
+            }
+            _ => return,
+        }
+        self.dialog_error = None;
+        cx.notify();
+    }
+
+    fn toggle_field_flag(&mut self, flag: FieldFlag, cx: &mut Context<Self>) {
+        if let Some(StudioDialog::AddField { draft, .. }) = &mut self.dialog {
+            match flag {
+                FieldFlag::Required => draft.required = !draft.required,
+                FieldFlag::Unique => draft.unique = !draft.unique,
+                FieldFlag::Searchable => {
+                    if draft.ty.is_text_like() {
+                        draft.searchable = !draft.searchable;
+                    }
+                }
+                FieldFlag::InList => draft.in_list = !draft.in_list,
+            }
+            self.dialog_error = None;
+            cx.notify();
+        }
+    }
+
+    fn on_create_screen(
+        &mut self,
+        resource: String,
+        kind: ScreenKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.state.create_screen(&resource, kind) {
+            Ok(id) => {
+                self.dialog = None;
+                self.dialog_error = None;
+                self.status = Some(format!("Created screen {id}."));
+                self.refresh_inspector(window, cx);
+            }
+            Err(err) => {
+                let message = studio_error_message(&err);
+                self.status = Some(message.clone());
+                self.dialog_error = Some(message);
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_rename_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(StudioDialog::RenameScreen { input }) = self.dialog.clone() else {
+            return;
+        };
+        let title = input_value(&input, cx).trim().to_string();
+        if title.is_empty() {
+            self.dialog_error = Some("Screen title must not be empty.".to_string());
+            cx.notify();
+            return;
+        }
+        if title != self.state.screen().title {
+            self.state.set_screen_title(title);
+            self.status = Some("Renamed. Save to write the change.".to_string());
+            self.refresh_inspector(window, cx);
+        } else {
+            self.status = None;
+        }
+        self.dialog = None;
+        self.dialog_error = None;
+        cx.notify();
+    }
+
+    fn on_delete_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.state.delete_current_screen() {
+            Ok(id) => {
+                self.dialog = None;
+                self.dialog_error = None;
+                self.status = Some(format!("Deleted screen {id}."));
+                self.refresh_inspector(window, cx);
+            }
+            Err(err) => {
+                let message = studio_error_message(&err);
+                self.status = Some(message.clone());
+                self.dialog_error = Some(message);
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_create_resource(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(StudioDialog::NewResource {
+            name,
+            table,
+            field_name,
+            mut draft,
+        }) = self.dialog.clone()
+        else {
+            return;
+        };
+        let resource_name = input_value(&name, cx).trim().to_string();
+        let table_value = input_value(&table, cx).trim().to_string();
+        let first_field = input_value(&field_name, cx).trim().to_string();
+        draft.name = if first_field.is_empty() {
+            "name".to_string()
+        } else {
+            first_field
+        };
+        let field = match draft.to_field() {
+            Ok(field) => field,
+            Err(message) => {
+                self.status = Some(message.clone());
+                self.dialog_error = Some(message);
+                cx.notify();
+                return;
+            }
+        };
+        let table_opt = (!table_value.is_empty()).then_some(table_value.as_str());
+        match self.state.create_resource(&resource_name, table_opt, field) {
+            Ok(id) => {
+                self.dialog = None;
+                self.dialog_error = None;
+                self.status = Some(format!(
+                    "Created resource and screens. Opened {id}. Run `railui migrate` and restart the app."
+                ));
+                self.refresh_inspector(window, cx);
+            }
+            Err(err) => {
+                let message = studio_error_message(&err);
+                self.status = Some(message.clone());
+                self.dialog_error = Some(message);
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_add_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(StudioDialog::AddField {
+            resource,
+            name,
+            default_value,
+            mut draft,
+        }) = self.dialog.clone()
+        else {
+            return;
+        };
+        draft.name = input_value(&name, cx).trim().to_string();
+        draft.default_text = input_value(&default_value, cx);
+        let field = match draft.to_field() {
+            Ok(field) => field,
+            Err(message) => {
+                self.status = Some(message.clone());
+                self.dialog_error = Some(message);
+                cx.notify();
+                return;
+            }
+        };
+        match self.state.add_field(&resource, field) {
+            Ok(()) => {
+                self.dialog = None;
+                self.dialog_error = None;
+                self.status = Some(format!(
+                    "Added the field to {resource}. Run `railui migrate` and restart the app."
+                ));
+                self.refresh_inspector(window, cx);
+            }
+            Err(err) => {
+                let message = studio_error_message(&err);
+                self.status = Some(message.clone());
+                self.dialog_error = Some(message);
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_rename_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(StudioDialog::RenameTable {
+            resource,
+            current_table,
+            input,
+        }) = self.dialog.clone()
+        else {
+            return;
+        };
+        let new_table = input_value(&input, cx).trim().to_string();
+        if new_table.is_empty() {
+            self.dialog_error = Some("Table name must not be empty.".to_string());
+            cx.notify();
+            return;
+        }
+        if new_table == current_table {
+            self.dialog = None;
+            self.dialog_error = None;
+            self.status = None;
+            cx.notify();
+            return;
+        }
+        match self.state.rename_resource_table(&resource, &new_table) {
+            Ok(()) => {
+                self.dialog = None;
+                self.dialog_error = None;
+                self.status = Some(format!(
+                    "Renamed table to {new_table}. Screen files and a migration were written. Run `railui migrate` and restart the app."
+                ));
+                self.refresh_inspector(window, cx);
+            }
+            Err(err) => {
+                let message = studio_error_message(&err);
+                self.status = Some(message.clone());
+                self.dialog_error = Some(message);
+            }
+        }
+        cx.notify();
+    }
+
     // ---- Rendering --------------------------------------------------------
 
     fn render_top_bar(&mut self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -837,6 +1190,7 @@ impl StudioApp {
 
     fn render_left_panel(&mut self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let screens = self.state.screens().to_vec();
+        let resources = self.state.schema().resources.clone();
         let current_id = self.state.screen().id.clone();
         let layers: Vec<(String, NodeKind)> = self
             .state
@@ -864,6 +1218,32 @@ impl StudioApp {
             .overflow_y_scroll();
 
         panel = panel.child(panels::section_label("Screens", theme));
+        panel = panel.child(
+            div()
+                .flex()
+                .gap_1()
+                .child(button(
+                    "studio-screen-new",
+                    "New",
+                    ButtonKind::Secondary,
+                    theme,
+                    cx.listener(|this, _ev, _window, cx| this.open_new_screen_dialog(cx)),
+                ))
+                .child(button(
+                    "studio-screen-rename",
+                    "Rename",
+                    ButtonKind::Ghost,
+                    theme,
+                    cx.listener(|this, _ev, window, cx| this.open_rename_screen_dialog(window, cx)),
+                ))
+                .child(button(
+                    "studio-screen-delete",
+                    "Delete",
+                    ButtonKind::Ghost,
+                    theme,
+                    cx.listener(|this, _ev, _window, cx| this.open_delete_screen_dialog(cx)),
+                )),
+        );
         for (index, entry) in screens.iter().enumerate() {
             let active = entry.id == current_id;
             let click_id = entry.id.clone();
@@ -887,6 +1267,83 @@ impl StudioApp {
                             .text_xs()
                             .text_color(rgb(theme.muted))
                             .child(entry.title.clone()),
+                    ),
+            );
+        }
+
+        panel = panel.child(panels::separator(theme));
+        panel = panel.child(panels::section_label("Schema", theme));
+        panel = panel.child(button(
+            "studio-resource-new",
+            "+ Resource",
+            ButtonKind::Secondary,
+            theme,
+            cx.listener(|this, _ev, window, cx| this.open_new_resource_dialog(window, cx)),
+        ));
+        if resources.is_empty() {
+            panel = panel.child(panels::hint("No resources yet.", theme));
+        }
+        for (index, resource) in resources.iter().enumerate() {
+            let resource_name = resource.name.clone();
+            let rename_resource = resource.name.clone();
+            let current_table = resource.table.clone();
+            let fields: Vec<&str> = resource.fields.iter().map(|f| f.name.as_str()).collect();
+            panel = panel.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(theme.text))
+                                    .child(format!("{} ({})", resource.name, resource.table)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_1()
+                                    .child(button(
+                                        format!("studio-field-add-{index}"),
+                                        "+ Field",
+                                        ButtonKind::Ghost,
+                                        theme,
+                                        cx.listener(move |this, _ev, window, cx| {
+                                            this.open_add_field_dialog(
+                                                resource_name.clone(),
+                                                window,
+                                                cx,
+                                            )
+                                        }),
+                                    ))
+                                    .child(button(
+                                        format!("studio-table-rename-{index}"),
+                                        "Rename table",
+                                        ButtonKind::Ghost,
+                                        theme,
+                                        cx.listener(move |this, _ev, window, cx| {
+                                            this.open_rename_table_dialog(
+                                                rename_resource.clone(),
+                                                current_table.clone(),
+                                                window,
+                                                cx,
+                                            )
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme.muted))
+                            .child(fields.join(", ")),
                     ),
             );
         }
@@ -1212,6 +1669,346 @@ impl StudioApp {
 
         bar.into_any_element()
     }
+
+    fn render_dialog(&mut self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let dialog = self.dialog.clone()?;
+        let error = self.dialog_error.clone();
+        let (title, content, actions): (&str, AnyElement, AnyElement) = match dialog {
+            StudioDialog::NewScreen => {
+                let missing = self.state.missing_screens();
+                let mut list = div()
+                    .id("studio-dialog-screen-list")
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .max_h(px(420.0))
+                    .overflow_y_scroll();
+                if missing.is_empty() {
+                    list = list.child(panels::hint(
+                        "Every resource already has list, new, and edit screens.",
+                        theme,
+                    ));
+                }
+                for (index, (resource, kind)) in missing.into_iter().enumerate() {
+                    let click_resource = resource.clone();
+                    list = list.child(button(
+                        format!("studio-new-screen-{index}"),
+                        format!("{} — {} screen", resource, kind.as_str()),
+                        ButtonKind::Secondary,
+                        theme,
+                        cx.listener(move |this, _ev, window, cx| {
+                            this.on_create_screen(click_resource.clone(), kind, window, cx)
+                        }),
+                    ));
+                }
+                let actions = div().flex().justify_end().child(button(
+                    "studio-dialog-cancel",
+                    "Cancel",
+                    ButtonKind::Ghost,
+                    theme,
+                    cx.listener(|this, _ev, _window, cx| this.close_dialog(cx)),
+                ));
+                (
+                    "New screen",
+                    list.into_any_element(),
+                    actions.into_any_element(),
+                )
+            }
+            StudioDialog::RenameScreen { input } => {
+                let content = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(panels::hint(
+                        "Renaming changes the screen title only. To change screen ids and file names, rename the resource table.",
+                        theme,
+                    ))
+                    .child(input_block("Title", &input, theme))
+                    .into_any_element();
+                let actions = div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(button(
+                        "studio-dialog-cancel",
+                        "Cancel",
+                        ButtonKind::Ghost,
+                        theme,
+                        cx.listener(|this, _ev, _window, cx| this.close_dialog(cx)),
+                    ))
+                    .child(button(
+                        "studio-dialog-rename",
+                        "Rename",
+                        ButtonKind::Primary,
+                        theme,
+                        cx.listener(|this, _ev, window, cx| this.on_rename_screen(window, cx)),
+                    ))
+                    .into_any_element();
+                ("Rename screen", content, actions)
+            }
+            StudioDialog::DeleteScreen => {
+                let id = self.state.screen().id.clone();
+                let content = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(panels::hint(
+                        format!(
+                            "Delete screens/{id}.json? The screen file is removed and this cannot be undone."
+                        ),
+                        theme,
+                    ))
+                    .into_any_element();
+                let actions = div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(button(
+                        "studio-dialog-cancel",
+                        "Cancel",
+                        ButtonKind::Ghost,
+                        theme,
+                        cx.listener(|this, _ev, _window, cx| this.close_dialog(cx)),
+                    ))
+                    .child(button(
+                        "studio-dialog-delete",
+                        "Delete screen",
+                        ButtonKind::Danger,
+                        theme,
+                        cx.listener(|this, _ev, window, cx| this.on_delete_screen(window, cx)),
+                    ))
+                    .into_any_element();
+                ("Delete screen", content, actions)
+            }
+            StudioDialog::NewResource {
+                name,
+                table,
+                field_name,
+                draft,
+            } => {
+                let content = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(input_block("Resource name", &name, theme))
+                    .child(input_block("Table (optional)", &table, theme))
+                    .child(input_block("First field name", &field_name, theme))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(button(
+                                "studio-dialog-field-type",
+                                format!("Type: {}", draft.ty),
+                                ButtonKind::Secondary,
+                                theme,
+                                cx.listener(|this, _ev, _window, cx| this.cycle_field_type(cx)),
+                            ))
+                            .child(panels::hint("Click to change type.", theme)),
+                    )
+                    .child(panels::hint(
+                        "Creates schema.json, a migration, default screens, and Rust models. Run `railui migrate` and restart the app.",
+                        theme,
+                    ))
+                    .into_any_element();
+                let actions = div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(button(
+                        "studio-dialog-cancel",
+                        "Cancel",
+                        ButtonKind::Ghost,
+                        theme,
+                        cx.listener(|this, _ev, _window, cx| this.close_dialog(cx)),
+                    ))
+                    .child(button(
+                        "studio-dialog-create-resource",
+                        "Create resource",
+                        ButtonKind::Primary,
+                        theme,
+                        cx.listener(|this, _ev, window, cx| this.on_create_resource(window, cx)),
+                    ))
+                    .into_any_element();
+                ("New resource", content, actions)
+            }
+            StudioDialog::AddField {
+                resource,
+                name,
+                default_value,
+                draft,
+            } => {
+                let kind = |enabled: bool| {
+                    if enabled {
+                        ButtonKind::Secondary
+                    } else {
+                        ButtonKind::Ghost
+                    }
+                };
+                let mut flags = div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(button(
+                        "studio-dialog-required",
+                        flag_label("Required", draft.required),
+                        kind(draft.required),
+                        theme,
+                        cx.listener(|this, _ev, _window, cx| {
+                            this.toggle_field_flag(FieldFlag::Required, cx)
+                        }),
+                    ))
+                    .child(button(
+                        "studio-dialog-unique",
+                        flag_label("Unique", draft.unique),
+                        kind(draft.unique),
+                        theme,
+                        cx.listener(|this, _ev, _window, cx| {
+                            this.toggle_field_flag(FieldFlag::Unique, cx)
+                        }),
+                    ))
+                    .child(button(
+                        "studio-dialog-in-list",
+                        flag_label("In list", draft.in_list),
+                        kind(draft.in_list),
+                        theme,
+                        cx.listener(|this, _ev, _window, cx| {
+                            this.toggle_field_flag(FieldFlag::InList, cx)
+                        }),
+                    ));
+                if draft.ty.is_text_like() {
+                    flags = flags.child(button(
+                        "studio-dialog-searchable",
+                        flag_label("Searchable", draft.searchable),
+                        kind(draft.searchable),
+                        theme,
+                        cx.listener(|this, _ev, _window, cx| {
+                            this.toggle_field_flag(FieldFlag::Searchable, cx)
+                        }),
+                    ));
+                }
+                let content = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(panels::hint(format!("Resource: {resource}"), theme))
+                    .child(input_block("Field name", &name, theme))
+                    .child(input_block("Default (optional)", &default_value, theme))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(button(
+                                "studio-dialog-field-type",
+                                format!("Type: {}", draft.ty),
+                                ButtonKind::Secondary,
+                                theme,
+                                cx.listener(|this, _ev, _window, cx| this.cycle_field_type(cx)),
+                            ))
+                            .child(panels::hint("Click to change type.", theme)),
+                    )
+                    .child(flags)
+                    .child(panels::hint(
+                        "New required fields need a default on existing tables; new unique fields cannot use a non-null default. Run `railui migrate` and restart the app.",
+                        theme,
+                    ))
+                    .into_any_element();
+                let actions = div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(button(
+                        "studio-dialog-cancel",
+                        "Cancel",
+                        ButtonKind::Ghost,
+                        theme,
+                        cx.listener(|this, _ev, _window, cx| this.close_dialog(cx)),
+                    ))
+                    .child(button(
+                        "studio-dialog-add-field",
+                        "Add field",
+                        ButtonKind::Primary,
+                        theme,
+                        cx.listener(|this, _ev, window, cx| this.on_add_field(window, cx)),
+                    ))
+                    .into_any_element();
+                ("Add field", content, actions)
+            }
+            StudioDialog::RenameTable {
+                resource,
+                current_table,
+                input,
+            } => {
+                let content = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(panels::hint(
+                        format!(
+                            "Rename the {resource} table from {current_table} to a new name. Screen files and their ids move to the new table name, and a migration renames the SQLite table, indexes, triggers, and FTS objects."
+                        ),
+                        theme,
+                    ))
+                    .child(input_block("New table name", &input, theme))
+                    .child(panels::hint(
+                        "Existing rows move with the table. Run `railui migrate` and restart the app after the rename.",
+                        theme,
+                    ))
+                    .into_any_element();
+                let actions = div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(button(
+                        "studio-dialog-cancel",
+                        "Cancel",
+                        ButtonKind::Ghost,
+                        theme,
+                        cx.listener(|this, _ev, _window, cx| this.close_dialog(cx)),
+                    ))
+                    .child(button(
+                        "studio-dialog-rename-table",
+                        "Rename table",
+                        ButtonKind::Primary,
+                        theme,
+                        cx.listener(|this, _ev, window, cx| this.on_rename_table(window, cx)),
+                    ))
+                    .into_any_element();
+                ("Rename table", content, actions)
+            }
+        };
+
+        let mut card = div()
+            .w(px(480.0))
+            .p_4()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(theme.border))
+            .bg(rgb(theme.panel))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().text_lg().text_color(rgb(theme.text)).child(title));
+        if let Some(message) = error {
+            card = card.child(panels::diagnostic(message, theme));
+        }
+        card = card.child(content).child(actions);
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x000000b3))
+                .child(card)
+                .into_any_element(),
+        )
+    }
 }
 
 impl Render for StudioApp {
@@ -1230,6 +2027,7 @@ impl Render for StudioApp {
         let center = self.render_canvas(theme, window, cx);
         let right = self.render_inspector(theme, cx);
         let bottom = self.render_status_bar(theme, cx);
+        let dialog = self.render_dialog(theme, cx);
 
         let mut root = div()
             .relative()
@@ -1250,6 +2048,10 @@ impl Render for StudioApp {
                     .child(right),
             )
             .child(bottom);
+
+        if let Some(dialog) = dialog {
+            root = root.child(dialog);
+        }
 
         if self.close_prompt {
             let screen_id = self.state.screen().id.clone();

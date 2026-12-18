@@ -328,7 +328,7 @@ rendered by host-owned built-in renderers, or the app should restart.
   missing table/column mismatch messages.
 - `app::tests::reload_notice_reports_elapsed_milliseconds` checks the
   `Screens reloaded in N ms` notice format.
-- The workspace test suite (129 tests) includes the runtime tests above and
+- The workspace test suite (170 tests) includes the runtime tests above and
   the tasklist example tests.
 - Live check on the rebuilt release `examples/shop` binary (2026-12-17, before
   the settle/retry change): a same-size edit from `Posts` to `POSTS` with the

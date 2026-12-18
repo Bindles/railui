@@ -9,7 +9,10 @@ pub mod watch;
 pub use actions::{
     ActionContext, ActionHandler, ActionOutcome, ActionRegistry, ActionTask, AsyncActionHandler,
 };
-pub use model::{DeleteArm, FormValues, blank_form, display_value, form_to_record, record_to_form};
+pub use model::{
+    DeleteArm, FormValues, blank_form, display_record_value, display_value, form_to_record,
+    record_is_trashed, record_to_form,
+};
 pub use railui_data::{
     DataError, FieldError, FieldErrorCode, ListQuery, ListResult, MigrationReport, MigrationStatus,
     Page, Record, Repository, Sort, SortDir,

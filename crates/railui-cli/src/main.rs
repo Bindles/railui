@@ -4,7 +4,8 @@ use std::process::{Command, ExitStatus};
 
 use railui_codegen::{
     CodegenError, GenerateReport, NewProjectOptions, alter_resource_with_weights, generate_models,
-    generate_resource, resource_from_specs_with_weights, scaffold_project,
+    generate_resource, resource_from_specs_for_alter_with_weights,
+    resource_from_specs_with_weights, scaffold_project,
 };
 use railui_core::{ValidationError, load_all_screens, load_schema};
 use railui_data::{DataError, Repository, run_bench};
@@ -102,8 +103,9 @@ USAGE:
 COMMANDS:
   new <PATH> [--name <package>] [--framework-path <dir>] [--vendor]
       Create a new project. --vendor copies framework crates into the project.
-  generate resource <Name> <field>... [--table <table>] [--alter] [--project <dir>]
+  generate resource <Name> <field>... [--table <table>] [--alter] [--soft-delete] [--project <dir>]
       Add a resource, migration, screens, and Rust models. --alter adds fields to an existing resource.
+      --soft-delete enables trash and restore for the resource.
   generate [--project <dir>]
       Regenerate Rust models from schema.json.
   dev [--project <dir>] [--release]
@@ -120,7 +122,7 @@ COMMANDS:
       Run the SQLite benchmark and print JSON timings.
 
 Field spec:
-  <name>:<type>[:required][:unique][:searchable][:in_list|:no_list][:weight=<n>][:default=<json>]
+  <name>:<type>[:required][:unique][:searchable][:in_list|:no_list][:weight=<n>][:references=<Resource>][:display=<field>][:default=<json>]
 
 Exit codes:
   0 success | 1 validation/user error | 2 usage error | 3 environment or I/O error
@@ -320,6 +322,7 @@ fn cmd_generate(args: &[String]) -> Result<i32, CliError> {
     let mut project = PathBuf::from(".");
     let mut table: Option<String> = None;
     let mut alter = false;
+    let mut soft_delete = false;
     let mut positionals: Vec<String> = Vec::new();
     let mut index = 0;
     while index < args.len() {
@@ -328,6 +331,7 @@ fn cmd_generate(args: &[String]) -> Result<i32, CliError> {
             "--project" => project = PathBuf::from(take_value(args, &mut index, "--project")?),
             "--table" => table = Some(take_value(args, &mut index, "--table")?),
             "--alter" => alter = true,
+            "--soft-delete" => soft_delete = true,
             other if other.starts_with('-') => {
                 return Err(CliError::Usage(format!(
                     "unknown option `{other}` for `railui generate`"
@@ -349,6 +353,11 @@ fn cmd_generate(args: &[String]) -> Result<i32, CliError> {
                 "option `--alter` is only valid with `generate resource`".to_string(),
             ));
         }
+        if soft_delete {
+            return Err(CliError::Usage(
+                "option `--soft-delete` is only valid with `generate resource`".to_string(),
+            ));
+        }
         let schema =
             load_schema(&project).map_err(|e| core_errors("could not load schema.json", e))?;
         let report = generate_models(&project, &schema).map_err(codegen_error)?;
@@ -363,7 +372,7 @@ fn cmd_generate(args: &[String]) -> Result<i32, CliError> {
     }
     if positionals.len() < 2 {
         return Err(CliError::Usage(
-            "usage: railui generate resource <Name> <field>... [--table <table>] [--alter]"
+            "usage: railui generate resource <Name> <field>... [--table <table>] [--alter] [--soft-delete]"
                 .to_string(),
         ));
     }
@@ -374,8 +383,13 @@ fn cmd_generate(args: &[String]) -> Result<i32, CliError> {
     }
     let name = &positionals[1];
     let specs = &positionals[2..];
-    let (resource, explicit_weights) =
-        resource_from_specs_with_weights(name, table.as_deref(), specs).map_err(codegen_error)?;
+    let (mut resource, explicit_weights) = if alter {
+        resource_from_specs_for_alter_with_weights(name, table.as_deref(), specs)
+    } else {
+        resource_from_specs_with_weights(name, table.as_deref(), specs)
+    }
+    .map_err(codegen_error)?;
+    resource.soft_delete = soft_delete;
     let report = if alter {
         alter_resource_with_weights(&project, resource, &explicit_weights).map_err(codegen_error)?
     } else {

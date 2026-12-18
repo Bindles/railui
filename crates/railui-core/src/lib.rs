@@ -13,8 +13,8 @@ pub use files::{
 };
 pub use grid::{COLS, MAX_ROWS, ROW_HEIGHT_PX, Size, clamp_rect, clamp_rect_to, min_size};
 pub use schema::{
-    DEFAULT_SEARCH_WEIGHT, Field, FieldType, Resource, Schema, humanize, resource_name_to_table,
-    validate_schema,
+    DEFAULT_SEARCH_WEIGHT, Field, FieldType, Resource, SYSTEM_FIELDS, Schema, humanize,
+    relation_display_key, resource_name_to_table, validate_schema, validate_schema_local,
 };
 pub use screen::{
     Grid, Node, NodeBody, NodeKind, RESERVED_ACTIONS, Rect, ScreenDoc, ScreenKind, validate_screen,

@@ -71,15 +71,19 @@ railui generate resource Post title:text:required:searchable \
 The field spec grammar is:
 
 ```text
-<name>:<type>[:required][:unique][:searchable][:in_list|:no_list][:weight=<n>][:default=<json>]
+<name>:<type>[:required][:unique][:searchable][:in_list|:no_list][:weight=<n>][:references=<Resource>][:display=<field>][:default=<json>]
 ```
 
 `required` is explicit. A field without `required` is optional. Supported
 types are `text`, `long_text`, `integer`, `float`, `boolean`, and `datetime`.
 `:weight=<n>` sets a searchable field's ranking weight (default `1.0`).
-`default=` takes a JSON value. Use `--table categories` when the automatic
-plural is wrong. See [search.md](search.md) for weighted ranking and CJK
-search routing.
+`:references=<Resource>` and `:display=<field>` define a single-valued relation
+on an integer field and choose its joined display field; see
+[relations.md](relations.md). Add `--soft-delete` to `generate resource` to
+enable trash and restore for that resource; see [soft-delete.md](soft-delete.md).
+`default=` takes a JSON value and must be last
+in a field spec. Use `--table categories` when the automatic plural is wrong.
+See [search.md](search.md) for weighted ranking and CJK search routing.
 
 The command adds the resource to `schema.json` and creates:
 
@@ -119,6 +123,10 @@ each resource and a table of rows. You can:
 - Click **New Post** to open the create form.
 - Click a table row to open the edit form.
 - Save, delete (click Delete twice to confirm), or go back.
+- For a resource generated with `--soft-delete`, the list header shows a
+  **Trash** toggle. Delete moves an active row to trash with the notice
+  `Moved to trash`; open a trashed row to see a banner and **Restore** button.
+  Delete on a trashed row requires a second click and purges it permanently.
 
 On first start, the runtime opens `railui.db` in the project folder and
 applies pending files from `migrations/`.
@@ -154,7 +162,11 @@ not write. If another program changes the screen file while you have unsaved
 edits, Studio shows a conflict with **Overwrite** and **Discard** choices.
 Studio also writes automatic recovery snapshots while edits are dirty and
 shows a Save & Close / Discard & Close / Cancel prompt if you close with
-unsaved edits; see [studio.md](studio.md).
+unsaved edits. The left panel can create missing default screens, rename a
+screen title, delete a screen (not the last one), add a resource or field, and
+rename a resource table (which moves its default screen files and ids) through
+the **Schema** section; schema changes write migrations and models, so run
+`railui migrate` and restart the app. See [studio.md](studio.md).
 
 See [docs/studio.md](studio.md) for the full builder guide and
 [docs/hot-reload.md](hot-reload.md) for reload behavior and limits.
@@ -171,9 +183,9 @@ Restart `railui dev` to load a changed `schema.json`; schema files are not
 hot-reloaded. While the app is running, a schema change shows a restart notice
 and is not applied to the open window.
 
-To add a field to an existing resource, run
-`railui generate resource ... --alter` with the full desired field list
-(existing fields plus the new one):
+To add a field to an existing resource, you can use **+ Field** in Studio's
+**Schema** panel, or run `railui generate resource ... --alter` with the full
+desired field list (existing fields plus the new one):
 
 ```bash
 railui generate resource Post \
@@ -196,6 +208,51 @@ a non-null default; leave it optional without a default and fill unique values
 first. Adding a unique index to an existing field requires distinct stored
 values. Dropping fields and changing `type`, `required`, or `default` on an
 existing field are refused; those need a hand-written migration.
+
+To add a relation to an existing resource, create the target resource first
+and then add an optional integer relation field with `--alter` (pass any
+fields you added earlier too, such as `summary` here):
+
+```bash
+railui generate resource Author name:text:required email:text
+railui generate resource Post \
+  title:text:required:searchable \
+  body:long_text:searchable \
+  published:boolean:default=false \
+  summary:text:searchable \
+  author:integer:references=Author:display=name \
+  --alter
+```
+
+The target must exist before the referencing resource is validated. Without
+`:display=`, the target's first `text` or `long_text` field is used. List
+tables show the joined author name; edit forms still take the numeric id, and
+deleting an Author that a Post references is refused. A new relation field
+must be optional without a default (`RAILUI_ALTER_RELATION_ADD`); changing
+`references` on an existing field is refused, while changing only `:display=`
+updates `schema.json` without a migration. For a display-only change you can
+omit `:references=`, for example `author:integer:display=email --alter`; the
+stored target is preserved. Omitting relation modifiers on an existing field
+preserves its stored values. See [relations.md](relations.md).
+
+To enable soft delete on a new or existing resource, add `--soft-delete`
+(`--alter --soft-delete` with the full field list for an existing resource):
+
+```bash
+railui generate resource Post \
+  title:text:required:searchable \
+  body:long_text:searchable \
+  published:boolean:default=false \
+  summary:text:searchable \
+  author:integer:references=Author:display=name \
+  --alter --soft-delete
+```
+
+The migration adds nullable `deleted_at` and `restored_at` columns and rebuilds
+unique indexes as partial indexes. Omitting `--soft-delete` on `--alter`
+preserves an existing soft-delete setting; the generator does not disable it.
+Rows deleted from the runtime move to trash and can be restored or purged. See
+[soft-delete.md](soft-delete.md).
 
 Adding a new resource uses `railui generate resource ...` without `--alter`.
 The generator writes the next migration and the default screens.
@@ -280,6 +337,7 @@ The output is JSON with median and p95 timings in milliseconds.
 
 - [CLI reference](cli.md)
 - [Schema format](schema-format.md)
+- [Relations and joined display](relations.md)
 - [Screen format](screen-format.md)
 - [Studio guide](studio.md)
 - [Custom actions](actions.md)

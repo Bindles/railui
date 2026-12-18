@@ -1,8 +1,10 @@
 # Studio guide
 
 Studio is the freeform drag-and-drop screen builder for railui. It edits the
-JSON files in `screens/` and previews the layout on the same 24-column grid the
-runtime uses. It does not run data queries or custom actions.
+JSON files in `screens/`, creates and deletes screens, and adds resources and
+fields through the same code generation pipeline as the CLI. It previews the
+layout on the same 24-column grid the runtime uses and does not run data
+queries or custom actions.
 
 ```bash
 railui studio
@@ -14,8 +16,8 @@ such as `posts.list`. If you omit it, Studio uses the last screen saved in
 `.railui/studio.json`, then the first screen sorted by id.
 
 All screen files must parse and pass validation when Studio opens. An invalid
-file stops startup with its path and errors. Studio does not create, rename,
-or delete screen files.
+file stops startup with its path and errors. Studio can add missing default
+screens and delete screens; see [Screens and schema](#screens-and-schema).
 
 ## Window layout
 
@@ -25,7 +27,8 @@ or delete screen files.
 +------------+-----------------------------------------------+-------------+
 | Left 240px | Center: scrollable 24-column canvas           | Right 300px |
 |  Screens   |   grid lines, nodes, selection outlines       |  Inspector  |
-|  Components|   drag ghost and snapped target outline       |  Diagnostics|
+|  Schema    |   drag ghost and snapped target outline       |  Diagnostics|
+|  Components|                                               |             |
 |  Layers    |                                               |             |
 +------------+-----------------------------------------------+-------------+
 | Status bar: file path | saved or dirty | message or conflict             |
@@ -34,7 +37,9 @@ or delete screen files.
 
 - **Screens** lists the project's screens sorted by id. Clicking a screen
   switches to it. While edits are unsaved, switching is refused; save or
-  discard first.
+  discard first. **New**, **Rename**, and **Delete** manage screens.
+- **Schema** lists each resource, its table, and field names, with **+
+  Resource** and per-resource **+ Field** and **Rename table** buttons.
 - **Components** has one palette entry for each node kind: Heading, Text,
   Field, Button, Search, Table, and Divider. Clicking one adds it to the
   canvas at the first free grid slot. Dragging from the palette is not in 1.0.
@@ -138,6 +143,64 @@ Other actions:
 - **Duplicate** copies the selected node with a new id, the same properties,
   a position shifted by one column and one row (clamped), and selects the
   copy. Overlap is allowed.
+
+## Screens and schema
+
+Screen files stay tied to a resource table: a screen id and file name are
+`<table>.<list|new|edit>`. Studio does not create extra screen ids, but a
+table rename moves the three default screens and their ids to the new table
+name.
+
+- **New** opens a dialog that lists every missing default screen for the
+  loaded resources (for example `Post — new screen`). Picking one writes the
+  generated default screen file and opens it. The current screen must be saved.
+- **Rename** opens a dialog for the screen title. Renaming marks the screen
+  dirty; **Save** writes it. The screen id and file name do not change. To
+  change screen ids and file names, use **Rename table** in the Schema panel.
+- **Delete** asks for confirmation, removes the open screen file and its
+  recovery snapshot, and opens the next remaining screen. It refuses while the
+  screen is dirty, when the file changed on disk, and when only one screen is
+  left. Deletion cannot be undone.
+- **+ Resource** asks for a resource name, an optional table name, the first
+  field name, and its type (click the type button to cycle through `text`,
+  `long_text`, `integer`, `float`, `boolean`, and `datetime`). It creates
+  `schema.json` changes, a create migration, the three default screens, and
+  generated Rust models, then opens the new list screen. The default table
+  name adds `s` to the snake_case resource name; set an explicit table for
+  irregular names such as `Category` → `categories`.
+- **+ Field** adds a field to an existing resource. The dialog takes a field
+  name, optional default, type, and **Required**, **Unique**, **In list**, and
+  (for text-like fields) **Searchable** flags. Defaults are parsed by type
+  (`true`/`false` for booleans, whole numbers for integers, finite numbers for
+  floats, raw text otherwise). Validation and alter rules match the CLI: a new
+  required field on an existing table needs a default, and a new unique field
+  cannot use a non-null default. Errors appear inside the dialog.
+- **Rename table** opens a dialog for a resource's new table name. On confirm,
+  Studio calls `railui_codegen::rename_resource_table`: it updates
+  `schema.json`, rewrites existing `screens/<old_table>.<kind>.json` files to
+  `<new_table>.<kind>` ids and file names, writes a
+  `NNNN_rename_<old_table>.sql` migration, and regenerates Rust models. The
+  migration drops old generated triggers, FTS tables, and indexes, runs
+  `ALTER TABLE` to rename the SQLite table with its rows, then recreates the
+  indexes, triggers, and FTS objects for the new table name. Existing rows and
+  search data are kept after `railui migrate`. If the open screen belongs to
+  the renamed resource, Studio opens its new screen id. Table renames need a
+  clean screen and unchanged `schema.json`, cannot use a table already owned by
+  another resource, and are rejected if a target screen file exists.
+
+Schema edits use the same `railui-codegen` writers as `railui generate
+resource` and `--alter`. Studio checks that `schema.json` matches its loaded
+copy before writing; if the file changed on disk, restart Studio. Schema and
+screen-management actions require a clean current screen. Studio does not run
+migrations: after a resource or field change, run `railui migrate` and restart
+the running app. Adding a field does not edit existing screens, so bind the new
+field in the inspector if you want it on a form.
+
+Schema panel editing is additive except for **Rename table**. It does not
+delete or rename resources, delete fields, change existing field
+types/required/default, add relation `references`/`display_field`, enable
+`soft_delete`, or edit `search_weight`. Use `railui generate resource ...
+--alter` or a hand-written migration and schema edit for those changes.
 
 ## Undo, redo, and dirty state
 
@@ -259,7 +322,16 @@ the final look in the running app.
   alignment guides. Grid lines and grid snap are the only alignment tools.
 - No palette drag-to-canvas; click a component to add it.
 - No z-order commands; node order is the order in the screen file.
-- No creation, deletion, or renaming of screen files, and no schema editing.
+- Screen names stay `<table>.<list|new|edit>`. Studio can create missing
+  screens, rename a screen title, delete screens, and rename a resource table
+  (which moves its default screens to the new ids and file names), but cannot
+  add extra screen ids or rename one screen file independently. The last
+  screen cannot be deleted.
+- Schema editing is additive except for table renames: create a resource with
+  one field, add a field, or rename a table. It does not delete resources or
+  fields, remove relation metadata, change field types/required/default, edit
+  soft delete or search weights, or run migrations. See
+  [Screens and schema](#screens-and-schema).
 - One window; no simultaneous editing of the same project.
 - Automatic recovery keeps one snapshot per screen under `.railui/recovery/`
   and refreshes it about every 300 ms while dirty; the newest edits before a

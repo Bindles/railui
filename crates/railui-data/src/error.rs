@@ -14,6 +14,17 @@ pub enum DataError {
     Unique { resource: String, field: String },
     #[error("{resource} #{id} was not found")]
     NotFound { resource: String, id: i64 },
+    #[error("`{resource}` does not use soft delete")]
+    SoftDeleteNotEnabled { resource: String },
+    #[error("`{resource}` #{id} is in the trash; restore it before editing")]
+    RecordInTrash { resource: String, id: i64 },
+    #[error("{resource} #{id} cannot be deleted: referenced by {by_resource}.{by_field}")]
+    ReferenceInUse {
+        resource: String,
+        id: i64,
+        by_resource: String,
+        by_field: String,
+    },
     #[error("search is not supported for `{0}`: no searchable fields")]
     SearchUnsupported(String),
     #[error("unsafe identifier `{0}`")]
@@ -48,4 +59,5 @@ pub enum FieldErrorCode {
     Required,
     WrongType,
     InvalidDateTime,
+    MissingReference,
 }

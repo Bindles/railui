@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use railui_core::{
     DEFAULT_SEARCH_WEIGHT, Field, FieldType, Grid, Node, NodeBody, Rect, Resource, Schema,
     ScreenDoc, ScreenKind, ValidationError, humanize, load_schema, pretty_json,
-    resource_name_to_table, save_schema, validate_schema, validate_screen, write_atomic,
+    resource_name_to_table, save_schema, validate_schema, validate_schema_local, validate_screen,
+    write_atomic,
 };
 use serde_json::Value;
 
@@ -360,6 +361,8 @@ fn parse_field_spec(spec: &str, index: usize) -> Result<(Field, bool), Validatio
         searchable: false,
         in_list: ty.default_in_list(),
         search_weight: DEFAULT_SEARCH_WEIGHT,
+        references: None,
+        display_field: None,
         label: None,
         default: None,
     };
@@ -411,6 +414,50 @@ fn parse_field_spec(spec: &str, index: usize) -> Result<(Field, bool), Validatio
             }
             continue;
         }
+        if let Some(after) = rest_mods.strip_prefix("references=") {
+            if !seen.insert("references") {
+                return Err(spec_error(index, "duplicate modifier `references`"));
+            }
+            let (value, next) = match after.split_once(':') {
+                Some((value, next)) => (value, Some(next)),
+                None => (after, None),
+            };
+            let value = value.trim();
+            if value.is_empty() {
+                return Err(spec_error(
+                    index,
+                    "`references=` requires a resource name, e.g. references=Author",
+                ));
+            }
+            field.references = Some(value.to_string());
+            match next {
+                Some(next) => rest_mods = next,
+                None => break,
+            }
+            continue;
+        }
+        if let Some(after) = rest_mods.strip_prefix("display=") {
+            if !seen.insert("display") {
+                return Err(spec_error(index, "duplicate modifier `display`"));
+            }
+            let (value, next) = match after.split_once(':') {
+                Some((value, next)) => (value, Some(next)),
+                None => (after, None),
+            };
+            let value = value.trim();
+            if value.is_empty() {
+                return Err(spec_error(
+                    index,
+                    "`display=` requires a field name, e.g. display=name",
+                ));
+            }
+            field.display_field = Some(value.to_string());
+            match next {
+                Some(next) => rest_mods = next,
+                None => break,
+            }
+            continue;
+        }
         let (token, next) = match rest_mods.split_once(':') {
             Some((token, next)) => (token, Some(next)),
             None => (rest_mods, None),
@@ -456,7 +503,7 @@ fn parse_field_spec(spec: &str, index: usize) -> Result<(Field, bool), Validatio
                 return Err(spec_error(
                     index,
                     format!(
-                        "unknown modifier `{other}`; use required, unique, searchable, in_list, no_list, weight=<number>, or default=<json>"
+                        "unknown modifier `{other}`; use required, unique, searchable, in_list, no_list, weight=<number>, references=<Resource>, display=<field>, or default=<json>"
                     ),
                 ));
             }
@@ -469,7 +516,7 @@ fn parse_field_spec(spec: &str, index: usize) -> Result<(Field, bool), Validatio
     Ok((field, weight_explicit))
 }
 
-fn parse_field_specs_with_weights(
+fn parse_field_specs_raw(
     specs: &[String],
 ) -> Result<(Vec<Field>, BTreeSet<String>), Vec<ValidationError>> {
     if specs.is_empty() {
@@ -496,19 +543,27 @@ fn parse_field_specs_with_weights(
     if !errors.is_empty() {
         return Err(errors);
     }
+    Ok((fields, explicit_weights))
+}
+
+fn parse_field_specs_with_weights(
+    specs: &[String],
+) -> Result<(Vec<Field>, BTreeSet<String>), Vec<ValidationError>> {
+    let (fields, explicit_weights) = parse_field_specs_raw(specs)?;
     let probe = Schema {
         version: 1,
         resources: vec![Resource {
             name: "SpecCheck".to_string(),
             table: "spec_checks".to_string(),
             fields: fields.clone(),
+            soft_delete: false,
         }],
     };
-    validate_schema(&probe)?;
+    validate_schema_local(&probe)?;
     Ok((fields, explicit_weights))
 }
 
-/// Parse `<name>:<type>[:required][:unique][:searchable][:in_list|:no_list][:weight=<n>][:default=<json>]`.
+/// Parse `<name>:<type>[:required][:unique][:searchable][:in_list|:no_list][:weight=<n>][:references=<Resource>][:display=<field>][:default=<json>]`.
 pub fn parse_field_specs(specs: &[String]) -> Result<Vec<Field>, Vec<ValidationError>> {
     Ok(parse_field_specs_with_weights(specs)?.0)
 }
@@ -545,6 +600,10 @@ pub fn render_models(schema: &Schema) -> String {
         }
         out.push_str("    pub created_at: String,\n");
         out.push_str("    pub updated_at: String,\n");
+        if resource.soft_delete {
+            out.push_str("    pub deleted_at: Option<String>,\n");
+            out.push_str("    pub restored_at: Option<String>,\n");
+        }
         out.push_str("}\n");
     }
     out
@@ -731,7 +790,7 @@ fn sql_literal(field: &Field, value: &Value) -> String {
     }
 }
 
-fn column_definition(field: &Field) -> String {
+fn column_definition(schema: &Schema, field: &Field) -> String {
     let mut line = format!("\"{}\" {}", field.name, field.ty.sql_type());
     if field.required {
         line.push_str(" NOT NULL");
@@ -745,32 +804,74 @@ fn column_definition(field: &Field) -> String {
             field.name
         ));
     }
+    if let Some(target) = field
+        .references
+        .as_deref()
+        .and_then(|name| schema.resource(name))
+    {
+        line.push_str(&format!(" REFERENCES \"{}\"(\"id\")", target.table));
+    }
     line
 }
 
-/// Render the SQL migration file for a new resource: table, unique indexes, and FTS5.
-pub fn render_migration(resource: &Resource) -> String {
+fn relation_index_sql(table: &str, field: &str) -> String {
+    format!("CREATE INDEX \"railui_ix_{table}_{field}\" ON \"{table}\" (\"{field}\");")
+}
+
+fn render_relation_indexes(resource: &Resource) -> String {
+    let table = &resource.table;
+    let mut out = String::new();
+    for field in resource.fields.iter().filter(|f| f.references.is_some()) {
+        out.push_str(&format!("\n{}\n", relation_index_sql(table, &field.name)));
+    }
+    out
+}
+
+fn unique_index_sql(resource: &Resource, field_name: &str) -> String {
+    let table = &resource.table;
+    if resource.soft_delete {
+        format!(
+            "CREATE UNIQUE INDEX \"railui_uq_{table}_{field_name}\" ON \"{table}\" (\"{field_name}\") WHERE \"deleted_at\" IS NULL;"
+        )
+    } else {
+        format!(
+            "CREATE UNIQUE INDEX \"railui_uq_{table}_{field_name}\" ON \"{table}\" (\"{field_name}\");"
+        )
+    }
+}
+
+/// Render the SQL migration file for a new resource: table, foreign keys,
+/// unique/relation indexes, and FTS5.
+pub fn render_migration(schema: &Schema, resource: &Resource) -> String {
     let table = &resource.table;
     let mut out = String::from(MIGRATION_HEADER);
     out.push_str(&format!("CREATE TABLE \"{table}\" (\n"));
     out.push_str("  \"id\" INTEGER PRIMARY KEY AUTOINCREMENT,\n");
     for field in &resource.fields {
         out.push_str("  ");
-        out.push_str(&column_definition(field));
+        out.push_str(&column_definition(schema, field));
         out.push_str(",\n");
     }
     out.push_str(
         "  \"created_at\" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),\n",
     );
-    out.push_str("  \"updated_at\" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))\n");
+    if resource.soft_delete {
+        out.push_str(
+            "  \"updated_at\" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),\n",
+        );
+        out.push_str("  \"deleted_at\" TEXT,\n");
+        out.push_str("  \"restored_at\" TEXT\n");
+    } else {
+        out.push_str(
+            "  \"updated_at\" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))\n",
+        );
+    }
     out.push_str(");\n");
 
     for field in resource.fields.iter().filter(|f| f.unique) {
-        out.push_str(&format!(
-            "\nCREATE UNIQUE INDEX \"railui_uq_{table}_{}\" ON \"{table}\" (\"{}\");\n",
-            field.name, field.name
-        ));
+        out.push_str(&format!("\n{}\n", unique_index_sql(resource, &field.name)));
     }
+    out.push_str(&render_relation_indexes(resource));
 
     out.push_str(&render_fts_objects(resource, false));
     out
@@ -850,7 +951,7 @@ pub fn generate_resource(
 
     let mut report = GenerateReport::default();
     let migration_path = next_migration_path(project_dir, "create", &resource.table)?;
-    let sql = render_migration(&resource);
+    let sql = render_migration(&schema, &resource);
     write_atomic(&migration_path, sql.as_bytes()).map_err(|e| io_err(&migration_path, e))?;
     report.created.push(migration_path);
 
@@ -892,6 +993,8 @@ struct AlterPlan {
     added: Vec<Field>,
     unique_added: Vec<Field>,
     unique_removed: Vec<String>,
+    rebuilt_unique: Vec<Field>,
+    soft_delete_enabled: bool,
     search_changed: bool,
     searchable_removed: bool,
 }
@@ -901,12 +1004,16 @@ impl AlterPlan {
         !self.added.is_empty()
             || !self.unique_added.is_empty()
             || !self.unique_removed.is_empty()
+            || self.soft_delete_enabled
             || self.search_changed
     }
 }
 
 fn storage_same(a: &Field, b: &Field) -> bool {
-    a.ty == b.ty && a.required == b.required && a.default == b.default
+    a.ty == b.ty
+        && a.required == b.required
+        && a.default == b.default
+        && a.references == b.references
 }
 
 fn plan_alter(existing: &Resource, updated: &Resource) -> Result<AlterPlan, Vec<ValidationError>> {
@@ -930,7 +1037,7 @@ fn plan_alter(existing: &Resource, updated: &Resource) -> Result<AlterPlan, Vec<
                         "RAILUI_ALTER_UNSUPPORTED_FIELD",
                         format!("{path_base}.{}", old.name),
                         format!(
-                            "changing type, required, or default on existing field `{}` needs a hand-written table-rebuild migration; new fields, label/in_list, unique, and searchable changes are generated",
+                            "changing type, required, default, or references on existing field `{}` needs a hand-written table-rebuild migration; new fields, label/in_list, display_field, unique, and searchable changes are generated",
                             old.name
                         ),
                     ));
@@ -948,25 +1055,36 @@ fn plan_alter(existing: &Resource, updated: &Resource) -> Result<AlterPlan, Vec<
         if existing.field(&new.name).is_some() {
             continue;
         }
-        if new.required && new.default.is_none() {
+        if new.references.is_some() && (new.required || new.default.is_some()) {
             errors.push(ValidationError::new(
-                "RAILUI_ALTER_REQUIRED_DEFAULT",
+                "RAILUI_ALTER_RELATION_ADD",
                 format!("{path_base}.{}", new.name),
                 format!(
-                    "new required field `{}` needs a default value for ALTER TABLE ADD COLUMN (for example :default=\"\") or must be optional",
+                    "new relation field `{}` must be optional without a default: SQLite cannot add a REFERENCES column with a non-NULL default, and existing rows get NULL",
                     new.name
                 ),
             ));
-        }
-        if new.unique && new.default.as_ref().is_some_and(|value| !value.is_null()) {
-            errors.push(ValidationError::new(
-                "RAILUI_ALTER_UNIQUE_DEFAULT",
-                format!("{path_base}.{}", new.name),
-                format!(
-                    "new unique field `{}` cannot use a non-null default on an existing table because every existing row would get the same value; make it optional without a default and fill unique values before adding the index",
-                    new.name
-                ),
-            ));
+        } else {
+            if new.required && new.default.is_none() {
+                errors.push(ValidationError::new(
+                    "RAILUI_ALTER_REQUIRED_DEFAULT",
+                    format!("{path_base}.{}", new.name),
+                    format!(
+                        "new required field `{}` needs a default value for ALTER TABLE ADD COLUMN (for example :default=\"\") or must be optional",
+                        new.name
+                    ),
+                ));
+            }
+            if new.unique && new.default.as_ref().is_some_and(|value| !value.is_null()) {
+                errors.push(ValidationError::new(
+                    "RAILUI_ALTER_UNIQUE_DEFAULT",
+                    format!("{path_base}.{}", new.name),
+                    format!(
+                        "new unique field `{}` cannot use a non-null default on an existing table because every existing row would get the same value; make it optional without a default and fill unique values before adding the index",
+                        new.name
+                    ),
+                ));
+            }
         }
         if new.unique {
             plan.unique_added.push(new.clone());
@@ -986,6 +1104,17 @@ fn plan_alter(existing: &Resource, updated: &Resource) -> Result<AlterPlan, Vec<
         .collect();
     plan.search_changed = old_search != new_search;
     plan.searchable_removed = !old_search.is_empty() && new_search.is_empty();
+    plan.soft_delete_enabled = !existing.soft_delete && updated.soft_delete;
+    if plan.soft_delete_enabled {
+        plan.rebuilt_unique = updated
+            .fields
+            .iter()
+            .filter(|field| {
+                field.unique && existing.field(&field.name).is_some_and(|old| old.unique)
+            })
+            .cloned()
+            .collect();
+    }
 
     if errors.is_empty() {
         Ok(plan)
@@ -1041,7 +1170,7 @@ fn render_fts_objects(resource: &Resource, rebuild: bool) -> String {
     out
 }
 
-fn render_alter_migration(updated: &Resource, plan: &AlterPlan) -> String {
+fn render_alter_migration(schema: &Schema, updated: &Resource, plan: &AlterPlan) -> String {
     let table = &updated.table;
     let mut out = String::from(MIGRATION_HEADER);
     out.push_str(&format!(
@@ -1051,14 +1180,28 @@ fn render_alter_migration(updated: &Resource, plan: &AlterPlan) -> String {
     for field in &plan.added {
         out.push_str(&format!(
             "\nALTER TABLE \"{table}\" ADD COLUMN {};\n",
-            column_definition(field)
+            column_definition(schema, field)
         ));
     }
-    for field in &plan.unique_added {
+    if plan.soft_delete_enabled {
         out.push_str(&format!(
-            "\nCREATE UNIQUE INDEX \"railui_uq_{table}_{}\" ON \"{table}\" (\"{}\");\n",
-            field.name, field.name
+            "\nALTER TABLE \"{table}\" ADD COLUMN \"deleted_at\" TEXT;\nALTER TABLE \"{table}\" ADD COLUMN \"restored_at\" TEXT;\n"
         ));
+    }
+    for field in &plan.rebuilt_unique {
+        out.push_str(&format!(
+            "\nDROP INDEX IF EXISTS \"railui_uq_{table}_{}\";\n",
+            field.name
+        ));
+    }
+    for field in &plan.rebuilt_unique {
+        out.push_str(&format!("\n{}\n", unique_index_sql(updated, &field.name)));
+    }
+    for field in &plan.unique_added {
+        out.push_str(&format!("\n{}\n", unique_index_sql(updated, &field.name)));
+    }
+    for field in plan.added.iter().filter(|field| field.references.is_some()) {
+        out.push_str(&format!("\n{}\n", relation_index_sql(table, &field.name)));
     }
     for field in &plan.unique_removed {
         out.push_str(&format!(
@@ -1122,6 +1265,9 @@ pub fn alter_resource_with_weights(
             ),
         )]));
     }
+    if existing.soft_delete && !resource.soft_delete {
+        resource.soft_delete = true;
+    }
     // The CLI field specs have no label modifier; keep existing labels unless
     // the caller supplied a new one, so an alter never drops a custom label.
     // Keep an existing non-default search weight when the spec omits
@@ -1141,6 +1287,16 @@ pub fn alter_resource_with_weights(
                 field.search_weight = old.search_weight;
             }
         }
+        if field.references.is_none() {
+            if let Some(old) = existing.field(&field.name) {
+                field.references = old.references.clone();
+            }
+        }
+        if field.display_field.is_none() {
+            if let Some(old) = existing.field(&field.name) {
+                field.display_field = old.display_field.clone();
+            }
+        }
     }
     schema.resources[index] = resource.clone();
     validate_schema(&schema)?;
@@ -1149,7 +1305,7 @@ pub fn alter_resource_with_weights(
     let mut report = GenerateReport::default();
     if plan.has_db_changes() {
         let migration_path = next_migration_path(project_dir, "alter", &resource.table)?;
-        let sql = render_alter_migration(&resource, &plan);
+        let sql = render_alter_migration(&schema, &resource, &plan);
         write_atomic(&migration_path, sql.as_bytes()).map_err(|e| io_err(&migration_path, e))?;
         report.created.push(migration_path);
     }
@@ -1168,6 +1324,159 @@ pub fn alter_resource_with_weights(
         report.skipped.push(schema_path);
     }
 
+    report.extend(generate_models(project_dir, &schema)?);
+    Ok(report)
+}
+
+/// Rename a resource's table and its generated screens. The migration drops
+/// old triggers, FTS tables, and generated indexes, renames the table, then
+/// recreates the indexes and FTS objects under the new table name. Existing
+/// rows stay in the renamed table. Screen files named for the old table are
+/// rewritten with the new ids and file names.
+pub fn rename_resource_table(
+    project_dir: &Path,
+    resource_name: &str,
+    new_table: &str,
+) -> Result<GenerateReport, CodegenError> {
+    let mut schema = load_schema(project_dir)?;
+    let index = schema
+        .resources
+        .iter()
+        .position(|resource| resource.name == resource_name)
+        .ok_or_else(|| {
+            CodegenError::Validation(vec![ValidationError::new(
+                "RAILUI_RESOURCE_NOT_FOUND",
+                "schema.json.resources",
+                format!("resource `{resource_name}` does not exist"),
+            )])
+        })?;
+    let old = schema.resources[index].clone();
+    let new_table = new_table.trim();
+    if new_table == old.table {
+        return Ok(GenerateReport::default());
+    }
+    if schema
+        .resources
+        .iter()
+        .enumerate()
+        .any(|(i, resource)| i != index && resource.table == new_table)
+    {
+        return Err(CodegenError::Validation(vec![ValidationError::new(
+            "RAILUI_TABLE_DUPLICATE",
+            "schema.json.resources",
+            format!("table `{new_table}` is already used by another resource"),
+        )]));
+    }
+    let mut updated = old.clone();
+    updated.table = new_table.to_string();
+    schema.resources[index] = updated.clone();
+    validate_schema(&schema)?;
+
+    let screens_dir = project_dir.join("screens");
+    let mut screen_renames: Vec<(PathBuf, PathBuf, String)> = Vec::new();
+    for kind in [ScreenKind::List, ScreenKind::New, ScreenKind::Edit] {
+        let old_id = ScreenDoc::screen_id(&old.table, kind);
+        let old_path = screens_dir.join(format!("{old_id}.json"));
+        if !old_path.exists() {
+            continue;
+        }
+        let raw = fs::read_to_string(&old_path).map_err(|e| io_err(&old_path, e))?;
+        let mut screen = ScreenDoc::from_json_str(&raw)?;
+        if screen.id != old_id {
+            return Err(CodegenError::Validation(vec![ValidationError::new(
+                "RAILUI_SCREEN_ID",
+                old_path.display().to_string(),
+                format!(
+                    "file name `{old_id}.json` does not match screen id `{}`",
+                    screen.id
+                ),
+            )]));
+        }
+        screen.id = ScreenDoc::screen_id(&updated.table, kind);
+        validate_screen(&schema, &screen)?;
+        let new_path = screens_dir.join(format!("{}.json", screen.id));
+        if new_path.exists() {
+            return Err(CodegenError::Conflict(format!(
+                "screen file `{}` already exists",
+                new_path.display()
+            )));
+        }
+        let text = screen
+            .to_json_pretty()
+            .map_err(|e| CodegenError::Conflict(format!("could not render screen: {e}")))?;
+        screen_renames.push((old_path, new_path, text));
+    }
+
+    let old_table = &old.table;
+    let mut sql = String::from(MIGRATION_HEADER);
+    sql.push_str(&format!(
+        "-- Rename resource {} table from {} to {}.\n",
+        updated.name, old_table, updated.table
+    ));
+    for prefix in ["railui_ai", "railui_ad", "railui_au"] {
+        sql.push_str(&format!(
+            "DROP TRIGGER IF EXISTS \"{prefix}_{old_table}\";\n"
+        ));
+    }
+    sql.push_str(&format!(
+        "DROP TABLE IF EXISTS \"railui_fts_{old_table}\";\nDROP TABLE IF EXISTS \"railui_fts_{old_table}_cjk\";\n"
+    ));
+    for field in old.fields.iter().filter(|field| field.unique) {
+        sql.push_str(&format!(
+            "DROP INDEX IF EXISTS \"railui_uq_{old_table}_{}\";\n",
+            field.name
+        ));
+    }
+    for field in old.fields.iter().filter(|field| field.references.is_some()) {
+        sql.push_str(&format!(
+            "DROP INDEX IF EXISTS \"railui_ix_{old_table}_{}\";\n",
+            field.name
+        ));
+    }
+    sql.push_str(&format!(
+        "\nALTER TABLE \"{}\" RENAME TO \"{}\";\n",
+        old_table, updated.table
+    ));
+    for field in updated.fields.iter().filter(|field| field.unique) {
+        sql.push_str(&format!("\n{}\n", unique_index_sql(&updated, &field.name)));
+    }
+    for field in updated
+        .fields
+        .iter()
+        .filter(|field| field.references.is_some())
+    {
+        sql.push_str(&format!(
+            "\n{}\n",
+            relation_index_sql(&updated.table, &field.name)
+        ));
+    }
+    sql.push_str(&render_fts_objects(&updated, true));
+
+    let mut report = GenerateReport::default();
+    let migration_path = next_migration_path(project_dir, "rename", old_table)?;
+    write_atomic(&migration_path, sql.as_bytes()).map_err(|e| io_err(&migration_path, e))?;
+    report.created.push(migration_path);
+    for (_old_path, new_path, text) in &screen_renames {
+        write_atomic(new_path, text.as_bytes()).map_err(|e| io_err(new_path, e))?;
+        report.created.push(new_path.clone());
+    }
+    for (old_path, _new_path, _text) in &screen_renames {
+        fs::remove_file(old_path).map_err(|e| io_err(old_path, e))?;
+    }
+
+    let schema_path = project_dir.join("schema.json");
+    let new_schema_text = schema
+        .to_json_pretty()
+        .map_err(|e| CodegenError::Conflict(format!("could not render schema: {e}")))?;
+    let changed = fs::read_to_string(&schema_path)
+        .map(|old| old != new_schema_text)
+        .unwrap_or(true);
+    save_schema(project_dir, &schema)?;
+    if changed {
+        report.updated.push(schema_path);
+    } else {
+        report.skipped.push(schema_path);
+    }
     report.extend(generate_models(project_dir, &schema)?);
     Ok(report)
 }
@@ -1193,7 +1502,7 @@ pub fn resource_from_specs_with_weights(
     table: Option<&str>,
     field_specs: &[String],
 ) -> Result<(Resource, BTreeSet<String>), CodegenError> {
-    let (fields, explicit_weights) = parse_field_specs_with_weights(field_specs)?;
+    let (fields, explicit_weights) = parse_field_specs_raw(field_specs)?;
     let table = table
         .map(|t| t.to_string())
         .unwrap_or_else(|| resource_name_to_table(name));
@@ -1201,13 +1510,38 @@ pub fn resource_from_specs_with_weights(
         name: name.to_string(),
         table,
         fields,
+        soft_delete: false,
     };
     let probe = Schema {
         version: 1,
         resources: vec![resource.clone()],
     };
-    validate_schema(&probe)?;
+    validate_schema_local(&probe)?;
     Ok((resource, explicit_weights))
+}
+
+/// Build a resource definition for `--alter` without validating relation
+/// metadata yet. A display-only spec can omit `references` and inherit it from
+/// the existing resource; `alter_resource_with_weights` validates the merged
+/// candidate schema before writing anything.
+pub fn resource_from_specs_for_alter_with_weights(
+    name: &str,
+    table: Option<&str>,
+    field_specs: &[String],
+) -> Result<(Resource, BTreeSet<String>), CodegenError> {
+    let (fields, explicit_weights) = parse_field_specs_raw(field_specs)?;
+    let table = table
+        .map(|t| t.to_string())
+        .unwrap_or_else(|| resource_name_to_table(name));
+    Ok((
+        Resource {
+            name: name.to_string(),
+            table,
+            fields,
+            soft_delete: false,
+        },
+        explicit_weights,
+    ))
 }
 
 // Keep `pretty_json` linked for callers that build their own JSON reports.

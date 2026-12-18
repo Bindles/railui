@@ -1,8 +1,8 @@
 # roadmap
 
 Tasklist / Roadmap example app built with railui 1.0. It shows railui's own
-roadmap in the native UI: 9 shipped 1.0 milestones, 16 completed post-1.0
-candidates, and 11 planned candidates (2 of them partially done) seeded from
+roadmap in the native UI: 9 shipped 1.0 milestones, 19 completed post-1.0
+candidates, and 8 planned candidates (2 of them partially done) seeded from
 [docs/ROADMAP.md](../../docs/ROADMAP.md).
 
 ## Run
@@ -52,11 +52,11 @@ clicked. See [search.md](../../docs/search.md).
 - `screens/*.json` - list, new, and edit screens.
 - `migrations/0001_create_tasks.sql` - table, both FTS5 indexes, and triggers.
 - `migrations/0002_seed_tasks.sql` - 36 roadmap tasks: 9 `Shipped 1.0`
-  milestones (`done`), 16 completed post-1.0 candidates (`done`), and 11
+  milestones (`done`), 19 completed post-1.0 candidates (`done`), and 8
   planned candidates (`planned`) across seven phases. Completed candidate rows
-  include a `Done 2026-12-17:` note in `details`; 2 partially done planned rows
-  (`Watcher hardening`, `Reload latency checks`) include a
-  `Partially done 2026-12-17:` note.
+  include a `Done 2026-12-17:` or `Done 2026-12-18:` note in `details`; 2
+  partially done planned rows (`Watcher hardening`, `Reload latency checks`)
+  include a `Partially done 2026-12-17:` note.
 - `src/actions.rs` - custom actions registered at startup.
 - `src/main.rs`, `src/lib.rs` - app entry point and library exports.
 - `src/generated/` - generated Rust models.
@@ -109,9 +109,10 @@ the Mark Done and Reopen actions.
 ## Limits
 
 The app is one flat task table on railui's standard CRUD screens. It has no
-kanban board, grouping, relations, or status/phase filter. Status and priority
-are plain fields without value validation. It uses a local, single-user SQLite
-database. The full guide is in [docs/tasklist.md](../../docs/tasklist.md).
+kanban board, grouping, or status/phase filter, and the example does not use
+relations or soft delete. Status and priority are plain fields without value validation. It
+uses a local, single-user SQLite database. The full guide is in
+[docs/tasklist.md](../../docs/tasklist.md).
 
 ## Framework
 

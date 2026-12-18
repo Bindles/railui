@@ -15,7 +15,7 @@ railui --help
 
 ```text
 railui new <PATH> [--name <package>] [--framework-path <dir>] [--vendor]
-railui generate resource <Name> <field>... [--table <table>] [--alter] [--project <dir>]
+railui generate resource <Name> <field>... [--table <table>] [--alter] [--soft-delete] [--project <dir>]
 railui generate [--project <dir>]
 railui dev [--project <dir>] [--release]
 railui studio [--project <dir>] [--screen <id>]
@@ -70,17 +70,19 @@ railui new /tmp/railui-shop-vendored --framework-path "$PWD" --vendor
 ### `railui generate resource`
 
 ```text
-railui generate resource <Name> <field>... [--table <table>] [--alter] [--project <dir>]
+railui generate resource <Name> <field>... [--table <table>] [--alter] [--soft-delete] [--project <dir>]
 ```
 
 Adds a resource to `schema.json` and generates its table migration, default
 screens, and Rust models. With `--alter`, it adds or changes fields on an
 existing resource instead; see [Altering an existing resource](#altering-an-existing-resource).
+Add `--soft-delete` to enable trash and restore for the resource; see
+[soft-delete.md](soft-delete.md).
 
 Field spec grammar:
 
 ```text
-<name>:<type>[:required][:unique][:searchable][:in_list|:no_list][:weight=<n>][:default=<json>]
+<name>:<type>[:required][:unique][:searchable][:in_list|:no_list][:weight=<n>][:references=<Resource>][:display=<field>][:default=<json>]
 ```
 
 - Types: `text`, `long_text`, `integer`, `float`, `boolean`, `datetime`.
@@ -90,10 +92,20 @@ Field spec grammar:
 - `:weight=<n>` sets `search_weight` for a `:searchable` field (finite and
   greater than `0`; default `1.0`). Weighted BM25 uses it when no column sort is
   active. See [search.md](search.md).
+- `:references=<Resource>` marks an `integer` field as a single-valued
+  many-to-one relation to another resource. The target resource must already
+  exist in `schema.json` when the command validates the full schema.
+  `:display=<field>` chooses the text or `long_text` field on the target used
+  for joined display; without it, the target's first text-like field is used.
+  Modifiers may appear in any order before `:default=`; repeated or empty
+  relation modifiers fail with `RAILUI_FIELD_SPEC`, and an unknown target or
+  invalid display field fails with `RAILUI_FIELD_REFERENCES`. See
+  [relations.md](relations.md).
 - `:in_list` / `:no_list` controls the default table columns. `in_list`
   defaults to true, except for `long_text` which defaults to false.
 - `:default=<json>` sets a JSON default, for example `:default=false`,
-  `:default=0`, or `:default='"draft"'`.
+  `:default=0`, or `:default='"draft"'`. Put `:default=<json>` last in a spec;
+  it consumes the rest of the spec as JSON.
 - Labels are not set on the command line; edit `label` in `schema.json`.
   `--alter` keeps existing labels when the field specs omit them, and new
   fields get the default title-cased label.
@@ -101,6 +113,20 @@ Field spec grammar:
 `--table <table>` overrides the automatic table name. The default is the
 singular resource name in snake_case with `s` appended, so `Post` becomes
 `posts`. Use `--table categories` for `Category`.
+
+`--soft-delete` sets `soft_delete: true` on the resource. The generated
+migration adds nullable `deleted_at TEXT` and `restored_at TEXT` columns and
+makes every unique index on that table partial with
+`WHERE "deleted_at" IS NULL`; generated models add
+`deleted_at: Option<String>` and `restored_at: Option<String>`. The flag is
+only valid with `generate resource`; other commands exit with code 2.
+
+Soft delete example:
+
+```bash
+railui generate resource Post title:text:required:searchable \
+  slug:text:unique --soft-delete
+```
 
 Example:
 
@@ -111,14 +137,29 @@ railui generate resource Post \
   published:boolean:default=false
 ```
 
-The command:
+Relation example (create the target first):
+
+```bash
+railui generate resource Author name:text:required email:text
+railui generate resource Post title:text:required \
+  author:integer:references=Author:display=email
+```
+
+The generated Post migration includes a `REFERENCES "authors"("id")`
+constraint on `author` and an index `railui_ix_posts_author`. Without
+`:display=`, the joined display uses Author's first text-like field (`name`).
+
+A relation field must be an `integer` and its target resource must exist. The
+command:
 
 1. Loads and validates `schema.json` before writing anything.
 2. Rejects a duplicate resource name or table with exit code 1. The
    duplicate-name error points to `--alter` for adding fields.
 3. Appends the resource.
 4. Writes `migrations/NNNN_create_<table>.sql` using the next four-digit
-   number, starting at `0001`.
+   number, starting at `0001`, including unique indexes (partial when soft
+   delete is enabled), relation `REFERENCES` constraints and relation
+   indexes, soft-delete columns, and FTS5 objects.
 5. Saves `schema.json`.
 6. Creates `screens/<table>.list.json`, `<table>.new.json`, and
    `<table>.edit.json` only when those files do not exist.
@@ -135,7 +176,7 @@ railui generate resource Post title:text:required:searchable
 #### Altering an existing resource
 
 ```text
-railui generate resource <Name> <field>... [--table <table>] --alter [--project <dir>]
+railui generate resource <Name> <field>... [--table <table>] --alter [--soft-delete] [--project <dir>]
 ```
 
 With `--alter`, the command updates an existing resource. Pass the full desired
@@ -150,6 +191,11 @@ Supported changes:
   or unique. A new unique field cannot have a non-null default (all existing
   rows would get the same value); leave it optional without a default, fill
   unique values, then add the index in a later alter.
+- Add relation fields. A new field with `:references=<Resource>` must be
+  optional and must not have a `:default=<json>` value; existing rows get
+  `NULL`. The migration adds the column with its `REFERENCES` clause and a
+  `railui_ix_<table>_<field>` index. Adding a required relation or a relation
+  with a default is refused with `RAILUI_ALTER_RELATION_ADD`.
 - Add or drop `:unique` indexes on existing fields. Adding a unique index to
   an existing field succeeds only when the stored values are distinct (or
   null); otherwise the migration fails at the SQLite unique index and the
@@ -161,8 +207,22 @@ Supported changes:
   reused. `--alter` keeps an existing non-default weight when the spec omits
   `weight=`, and an explicit `:weight=1` resets it to the default `1.0`.
   Removing `:searchable` also resets the weight to `1.0`.
+- Enable soft delete with `--soft-delete`. The migration adds nullable
+  `deleted_at` and `restored_at` columns and drops and recreates existing
+  unique indexes on the table as partial unique indexes with
+  `WHERE "deleted_at" IS NULL`. Omitting `--soft-delete` preserves an existing
+  `soft_delete: true` setting. The generator does not disable soft delete on
+  an existing resource; write a hand-written table-rebuild migration if you
+  need to turn it off.
 - Change `:in_list` on existing fields. This updates `schema.json` only; screens
   are not edited.
+- Change `:display=<field>` on an existing relation. This updates
+  `schema.json` only; no migration is written. `--alter` preserves existing
+  `references` and `display_field` values when the field spec omits them, so a
+  display-only change can omit `:references=` (for example
+  `author:integer:display=email --alter`). Changing `references` on an existing
+  field is refused with `RAILUI_ALTER_UNSUPPORTED_FIELD`; that needs a
+  hand-written table rebuild.
 
 The command:
 
@@ -170,9 +230,12 @@ The command:
    `RAILUI_RESOURCE_NOT_FOUND`.
 2. Validates the full candidate schema before writing anything.
 3. Writes `migrations/NNNN_alter_<table>.sql` only when the database needs a
-   change. The migration runs `ALTER TABLE ADD COLUMN` for new fields, adds or
-   drops unique indexes, and rebuilds or drops both FTS5 search tables and
-   triggers when the searchable field set changes.
+   change. The migration runs `ALTER TABLE ADD COLUMN` for new fields
+   (including relation `REFERENCES` clauses and relation indexes), enables
+   soft delete when requested (adds the two nullable timestamp columns and
+   rebuilds unique indexes as partial), adds or drops unique indexes, and
+   rebuilds or drops both FTS5 search tables and triggers when the searchable
+   field set changes.
 4. Saves `schema.json` and regenerates models when their bytes change.
 5. Leaves existing screens in place. Add a Field node in Studio or edit the
    screen JSON if a new field should appear.
@@ -184,9 +247,10 @@ hint:
 | Code | Refused change |
 |---|---|
 | `RAILUI_ALTER_DROP_FIELD` | Removing an existing field. |
-| `RAILUI_ALTER_UNSUPPORTED_FIELD` | Changing `type`, `required`, or `default` on an existing field. |
+| `RAILUI_ALTER_UNSUPPORTED_FIELD` | Changing `type`, `required`, `default`, or `references` on an existing field. |
 | `RAILUI_ALTER_REQUIRED_DEFAULT` | Adding a required field without a `:default=<json>` value. |
 | `RAILUI_ALTER_UNIQUE_DEFAULT` | Adding a unique field with a non-null default on an existing table. |
+| `RAILUI_ALTER_RELATION_ADD` | Adding a relation field that is required or has a default. |
 | `RAILUI_TABLE_IMMUTABLE` | Changing the resource table. |
 | `RAILUI_RESOURCE_NOT_FOUND` | Using `--alter` for a resource that does not exist. |
 
@@ -204,8 +268,8 @@ railui generate resource Post \
 Apply the migration with `railui migrate`, or restart the app so startup applies
 it, then restart Studio or the app to load the new schema.
 
-`--alter` is only valid with `generate resource`; other commands exit with
-code 2.
+`--alter` and `--soft-delete` are only valid with `generate resource`; other
+commands exit with code 2.
 
 ### `railui generate`
 
@@ -266,8 +330,13 @@ missing, it tries
 The fallback builds Studio from the framework source tree and takes a little
 time on the first run. If the binary cannot be launched, the command exits 3.
 
-Studio edits screens only. It does not edit `schema.json`, create screens, or
-rename files. See [studio.md](studio.md).
+Studio edits screen files, can create missing default screens, rename screen
+titles, delete screens (not the last one), add resources or fields, and rename
+a resource table through the code generator. Table renames move the default
+screen ids/files to the new table name and write a rename migration. Schema
+changes write a migration; run `railui migrate` and restart the app to apply
+them. Screen ids and file names stay tied to the resource table. See
+[studio.md](studio.md).
 
 ### `railui migrate`
 

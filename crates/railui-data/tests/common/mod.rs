@@ -21,6 +21,8 @@ pub fn field(
         searchable,
         in_list,
         search_weight: 1.0,
+        references: None,
+        display_field: None,
         label: None,
         default,
     }
@@ -30,6 +32,7 @@ pub fn posts_resource() -> Resource {
     Resource {
         name: "Post".to_string(),
         table: "posts".to_string(),
+        soft_delete: false,
         fields: vec![
             field("title", FieldType::Text, true, false, true, true, None),
             field("body", FieldType::LongText, false, false, true, false, None),
@@ -57,6 +60,7 @@ pub fn items_resource() -> Resource {
     Resource {
         name: "Item".to_string(),
         table: "items".to_string(),
+        soft_delete: false,
         fields: vec![
             field("name", FieldType::Text, true, false, false, true, None),
             field(

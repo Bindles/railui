@@ -2,8 +2,8 @@ use railui_core::Resource;
 
 use crate::error::DataError;
 use crate::sql::{
-    SYSTEM_FIELDS, contains_cjk, fts_table, parse_search, quote_ident, render_prefix_query,
-    render_trigram_query, trigram_eligible,
+    contains_cjk, fts_table, parse_search, quote_ident, render_prefix_query, render_trigram_query,
+    trigram_eligible,
 };
 use crate::types::{Sort, SortDir};
 
@@ -76,16 +76,49 @@ pub fn plan_search(
     })
 }
 
-pub fn count_sql(resource: &Resource, plan: &SearchPlan) -> Result<String, DataError> {
+fn trash_filter_sql(resource: &Resource, trashed: bool) -> Result<Option<String>, DataError> {
+    if !resource.soft_delete {
+        return Ok(None);
+    }
     let table = quote_ident(&resource.table)?;
+    let column = format!("{table}.\"deleted_at\"");
+    Ok(Some(if trashed {
+        format!("{column} IS NOT NULL")
+    } else {
+        format!("{column} IS NULL")
+    }))
+}
+
+fn combine_where(first: &str, second: Option<&str>) -> String {
+    match second {
+        Some(second) => format!("{first} AND {second}"),
+        None => first.to_string(),
+    }
+}
+
+pub fn count_sql(
+    resource: &Resource,
+    plan: &SearchPlan,
+    trashed: bool,
+) -> Result<String, DataError> {
+    let table = quote_ident(&resource.table)?;
+    let filter = trash_filter_sql(resource, trashed)?;
     match plan {
-        SearchPlan::None => Ok(format!("SELECT COUNT(*) FROM {table}")),
+        SearchPlan::None => Ok(match &filter {
+            Some(filter) => format!("SELECT COUNT(*) FROM {table} WHERE {filter}"),
+            None => format!("SELECT COUNT(*) FROM {table}"),
+        }),
         SearchPlan::NoTerms => Ok("SELECT 0".to_string()),
-        SearchPlan::Fts { table: fts, .. } => Ok(format!(
-            "SELECT COUNT(*) FROM \"{fts}\" WHERE \"{fts}\" MATCH ?1"
-        )),
+        SearchPlan::Fts { table: fts, .. } => match &filter {
+            Some(filter) => Ok(format!(
+                "SELECT COUNT(*) FROM \"{fts}\" JOIN {table} ON \"{fts}\".\"rowid\" = {table}.\"id\" WHERE \"{fts}\" MATCH ?1 AND {filter}"
+            )),
+            None => Ok(format!(
+                "SELECT COUNT(*) FROM \"{fts}\" WHERE \"{fts}\" MATCH ?1"
+            )),
+        },
         SearchPlan::Scan { terms } => {
-            let where_sql = scan_where_sql(resource, terms)?;
+            let where_sql = combine_where(&scan_where_sql(resource, terms)?, filter.as_deref());
             Ok(format!("SELECT COUNT(*) FROM {table} WHERE {where_sql}"))
         }
     }
@@ -96,14 +129,21 @@ pub fn page_sql(
     columns_sql: &str,
     plan: &SearchPlan,
     sort: Option<&Sort>,
+    trashed: bool,
 ) -> Result<String, DataError> {
     let table = quote_ident(&resource.table)?;
+    let filter = trash_filter_sql(resource, trashed)?;
     match plan {
         SearchPlan::None => {
             let order = order_by_sql(resource, sort)?;
-            Ok(format!(
-                "SELECT {columns_sql} FROM {table} ORDER BY {order} LIMIT ?1 OFFSET ?2"
-            ))
+            Ok(match &filter {
+                Some(filter) => format!(
+                    "SELECT {columns_sql} FROM {table} WHERE {filter} ORDER BY {order} LIMIT ?1 OFFSET ?2"
+                ),
+                None => {
+                    format!("SELECT {columns_sql} FROM {table} ORDER BY {order} LIMIT ?1 OFFSET ?2")
+                }
+            })
         }
         SearchPlan::NoTerms => Ok(format!(
             "SELECT {columns_sql} FROM {table} WHERE 0 LIMIT ?1 OFFSET ?2"
@@ -113,12 +153,16 @@ pub fn page_sql(
                 Some(sort) => order_by_sql(resource, Some(sort))?,
                 None => bm25_order_sql(resource, fts)?,
             };
+            let filter_clause = match &filter {
+                Some(filter) => format!(" AND {filter}"),
+                None => String::new(),
+            };
             Ok(format!(
-                "SELECT {columns_sql} FROM {table} JOIN \"{fts}\" ON \"{fts}\".\"rowid\" = {table}.\"id\" WHERE \"{fts}\" MATCH ?1 ORDER BY {order} LIMIT ?2 OFFSET ?3"
+                "SELECT {columns_sql} FROM {table} JOIN \"{fts}\" ON \"{fts}\".\"rowid\" = {table}.\"id\" WHERE \"{fts}\" MATCH ?1{filter_clause} ORDER BY {order} LIMIT ?2 OFFSET ?3"
             ))
         }
         SearchPlan::Scan { terms } => {
-            let where_sql = scan_where_sql(resource, terms)?;
+            let where_sql = combine_where(&scan_where_sql(resource, terms)?, filter.as_deref());
             let order = match sort {
                 Some(sort) => order_by_sql(resource, Some(sort))?,
                 None => scan_order_sql(resource, terms)?,
@@ -138,8 +182,11 @@ fn order_by_sql(resource: &Resource, sort: Option<&Sort>) -> Result<String, Data
     let Some(sort) = sort else {
         return Ok(format!("{table}.\"id\" DESC"));
     };
-    let known = SYSTEM_FIELDS.contains(&sort.field.as_str())
-        || resource.fields.iter().any(|f| f.name == sort.field);
+    let known = match sort.field.as_str() {
+        "id" | "created_at" | "updated_at" => true,
+        "deleted_at" | "restored_at" => resource.soft_delete,
+        _ => resource.fields.iter().any(|f| f.name == sort.field),
+    };
     if !known {
         return Err(DataError::UnknownField {
             resource: resource.name.clone(),

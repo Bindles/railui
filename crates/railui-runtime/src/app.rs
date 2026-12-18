@@ -19,7 +19,8 @@ use crate::actions::{
     ActionContext, ActionEntry, ActionOutcome, ActionRegistry, ActionTask, PendingAction,
 };
 use crate::model::{
-    DeleteArm, FormValues, blank_form, display_value, form_to_record, record_to_form,
+    DeleteArm, FormValues, blank_form, display_record_value, form_to_record, record_is_trashed,
+    record_to_form,
 };
 use crate::store::{RuntimeStore, map_data_error};
 use crate::watch::{FailureAction, ReloadFlow, SchemaWatcher, ScreenWatcher, WATCH_POLL_INTERVAL};
@@ -28,6 +29,8 @@ use crate::{RunOptions, flag_enabled};
 const PAGE_SIZE: usize = 200;
 const ROW_HEIGHT: f32 = 32.0;
 const TABLE_ROW_HEIGHT: f32 = 34.0;
+const TRASHED_SAVE_ERROR: &str = "This record is in the trash; restore it before editing.";
+const TRASHED_BANNER: &str = "This record is in the trash. Restore it before editing.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Route {
@@ -60,6 +63,7 @@ struct ListState {
     total: u64,
     pages: HashMap<usize, Vec<Record>>,
     scroll: UniformListScrollHandle,
+    trashed: bool,
 }
 
 impl ListState {
@@ -70,6 +74,7 @@ impl ListState {
             total: 0,
             pages: HashMap::new(),
             scroll: UniformListScrollHandle::new(),
+            trashed: false,
         }
     }
 }
@@ -85,6 +90,7 @@ struct FormState {
     controls: BTreeMap<String, FormControl>,
     bools: BTreeMap<String, bool>,
     field_errors: BTreeMap<String, String>,
+    trashed: bool,
 }
 
 impl FormState {
@@ -121,6 +127,7 @@ impl FormState {
             controls,
             bools: values.bools,
             field_errors: BTreeMap::new(),
+            trashed: false,
         }
     }
 
@@ -178,6 +185,34 @@ pub(crate) struct RuntimeApp {
 fn non_empty(value: &str) -> Option<String> {
     let trimmed = value.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn list_title(title: &str, trashed: bool) -> String {
+    if trashed {
+        format!("{title} — Trash")
+    } else {
+        title.to_string()
+    }
+}
+
+fn trash_toggle_label(trashed: bool) -> &'static str {
+    if trashed { "Back to records" } else { "Trash" }
+}
+
+fn empty_table_message(trashed: bool) -> &'static str {
+    if trashed {
+        "Trash is empty"
+    } else {
+        "No records yet"
+    }
+}
+
+fn delete_confirm_notice(trashed: bool) -> &'static str {
+    if trashed {
+        "Click delete again to delete permanently"
+    } else {
+        "Click delete again to confirm"
+    }
 }
 
 /// Updates the reload error and notice without touching user-facing app errors.
@@ -485,6 +520,16 @@ impl RuntimeApp {
     }
 
     fn open_list(&mut self, resource_name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_list_scoped(resource_name, false, window, cx);
+    }
+
+    fn open_list_scoped(
+        &mut self,
+        resource_name: &str,
+        trashed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(resource) = self.schema.resource(resource_name).cloned() else {
             self.error = Some(format!("Unknown resource `{resource_name}`"));
             self.notice = None;
@@ -502,6 +547,7 @@ impl RuntimeApp {
         self.search_input = None;
         self.search_sub = None;
         self.list = ListState::new();
+        self.list.trashed = trashed && resource.soft_delete;
         self.error = None;
         self.notice = None;
         self.pending_action.cancel();
@@ -563,7 +609,7 @@ impl RuntimeApp {
             cx.notify();
             return;
         }
-        let record = match self.store.get(&resource.name, id) {
+        let record = match self.store.get_any(&resource.name, id) {
             Ok(Some(record)) => record,
             Ok(None) => {
                 self.error = Some(format!("{} #{id} was not found", resource.name));
@@ -578,8 +624,11 @@ impl RuntimeApp {
                 return;
             }
         };
+        let trashed = record_is_trashed(&record);
         let values = record_to_form(&resource, &record);
-        self.form = Some(FormState::new(&resource, Some(id), values, window, cx));
+        let mut form = FormState::new(&resource, Some(id), values, window, cx);
+        form.trashed = trashed;
+        self.form = Some(form);
         self.route = Route::Edit {
             resource: resource.name.clone(),
             id,
@@ -607,7 +656,12 @@ impl RuntimeApp {
             sort: self.list.sort.clone(),
             page: Page::new(0, PAGE_SIZE as u32),
         };
-        match self.store.list(&resource_name, &query) {
+        let result = if self.list.trashed && resource.soft_delete {
+            self.store.list_trashed(&resource_name, &query)
+        } else {
+            self.store.list(&resource_name, &query)
+        };
+        match result {
             Ok(result) => {
                 self.list.total = result.total;
                 self.list.pages.clear();
@@ -640,7 +694,12 @@ impl RuntimeApp {
             sort: self.list.sort.clone(),
             page: Page::new((page * PAGE_SIZE) as u32, PAGE_SIZE as u32),
         };
-        match self.store.list(&resource_name, &query) {
+        let result = if self.list.trashed && resource.soft_delete {
+            self.store.list_trashed(&resource_name, &query)
+        } else {
+            self.store.list(&resource_name, &query)
+        };
+        match result {
             Ok(result) => {
                 self.list.pages.insert(page, result.rows);
             }
@@ -671,6 +730,12 @@ impl RuntimeApp {
         let Some(form) = self.form.as_ref() else {
             return;
         };
+        if form.trashed {
+            self.error = Some(TRASHED_SAVE_ERROR.to_string());
+            self.notice = None;
+            cx.notify();
+            return;
+        }
         let resource_name = form.resource.clone();
         let Some(resource) = self.schema.resource(&resource_name).cloned() else {
             return;
@@ -704,9 +769,13 @@ impl RuntimeApp {
                 cx.notify();
             }
             Err(err) => {
+                let record_in_trash = matches!(&err, railui_data::DataError::RecordInTrash { .. });
                 let ui = map_data_error(err);
                 if let Some(form) = self.form.as_mut() {
                     form.field_errors = ui.fields;
+                    if record_in_trash {
+                        form.trashed = true;
+                    }
                 }
                 self.error = Some(ui.message);
                 self.notice = None;
@@ -729,17 +798,46 @@ impl RuntimeApp {
             return;
         };
         let resource_name = form.resource.clone();
+        let trashed = form.trashed;
+        let soft_delete = self
+            .schema
+            .resource(&resource_name)
+            .is_some_and(|resource| resource.soft_delete);
         if !self.delete_arm.confirm(record_id) {
-            self.notice = Some("Click delete again to confirm".to_string());
+            self.notice = Some(delete_confirm_notice(trashed).to_string());
             self.error = None;
             cx.notify();
+            return;
+        }
+        if trashed {
+            match self.store.purge(&resource_name, record_id) {
+                Ok(deleted) => {
+                    self.open_list_scoped(&resource_name, true, window, cx);
+                    self.notice = Some(if deleted {
+                        "Permanently deleted".to_string()
+                    } else {
+                        "Record was already deleted".to_string()
+                    });
+                    self.error = None;
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.error = Some(map_data_error(err).message);
+                    self.notice = None;
+                    cx.notify();
+                }
+            }
             return;
         }
         match self.store.delete(&resource_name, record_id) {
             Ok(deleted) => {
                 self.open_list(&resource_name, window, cx);
                 self.notice = Some(if deleted {
-                    "Deleted".to_string()
+                    if soft_delete {
+                        "Moved to trash".to_string()
+                    } else {
+                        "Deleted".to_string()
+                    }
                 } else {
                     "Record was already deleted".to_string()
                 });
@@ -752,6 +850,60 @@ impl RuntimeApp {
                 cx.notify();
             }
         }
+    }
+
+    fn restore_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.form.as_ref() else {
+            self.error = Some("Restore is only available on an edit screen".to_string());
+            self.notice = None;
+            cx.notify();
+            return;
+        };
+        let Some(record_id) = form.record_id else {
+            self.error = Some("Restore is only available on an edit screen".to_string());
+            self.notice = None;
+            cx.notify();
+            return;
+        };
+        let resource_name = form.resource.clone();
+        match self.store.restore(&resource_name, record_id) {
+            Ok(restored) => {
+                self.open_list(&resource_name, window, cx);
+                self.notice = Some(if restored {
+                    "Restored".to_string()
+                } else {
+                    "Record was not in the trash".to_string()
+                });
+                self.error = None;
+                cx.notify();
+            }
+            Err(err) => {
+                let ui = map_data_error(err);
+                if let Some(form) = self.form.as_mut() {
+                    form.field_errors = ui.fields;
+                }
+                self.error = Some(ui.message);
+                self.notice = None;
+                cx.notify();
+            }
+        }
+    }
+
+    fn toggle_trash(&mut self, cx: &mut Context<Self>) {
+        let Some(resource) = self.current_resource() else {
+            return;
+        };
+        if !resource.soft_delete {
+            return;
+        }
+        self.list.trashed = !self.list.trashed;
+        self.list.total = 0;
+        self.list.pages.clear();
+        self.list.scroll = UniformListScrollHandle::new();
+        self.delete_arm.reset();
+        self.error = None;
+        self.notice = None;
+        self.refresh_list_page_zero(cx);
     }
 
     fn finish_custom_action(
@@ -852,9 +1004,17 @@ impl RuntimeApp {
             }
             "save_record" => self.save_form(window, cx),
             "delete_record" => self.delete_current(window, cx),
+            "restore_record" => self.restore_current(window, cx),
+            "toggle_trash" => self.toggle_trash(cx),
             "back" => {
                 let resource = self.route.resource().to_string();
-                self.open_list(&resource, window, cx);
+                let trashed_form = matches!(self.route, Route::Edit { .. })
+                    && self.form.as_ref().is_some_and(|form| form.trashed);
+                if trashed_form {
+                    self.open_list_scoped(&resource, true, window, cx);
+                } else {
+                    self.open_list(&resource, window, cx);
+                }
             }
             "refresh" => match self.route.clone() {
                 Route::List { .. } => self.refresh_list_page_zero(cx),
@@ -1296,7 +1456,7 @@ impl RuntimeApp {
                 .justify_center()
                 .text_sm()
                 .text_color(rgb(theme.muted))
-                .child("No records yet")
+                .child(empty_table_message(self.list.trashed))
                 .into_any_element()
         } else {
             let columns_for_rows = columns.clone();
@@ -1349,10 +1509,7 @@ impl RuntimeApp {
                                                 .text_ellipsis()
                                                 .text_sm()
                                                 .text_color(rgb(theme.text))
-                                                .child(display_value(
-                                                    field,
-                                                    record.get(&field.name),
-                                                )),
+                                                .child(display_record_value(field, &record)),
                                         );
                                     }
                                     row.on_click(cx.listener(
@@ -1440,6 +1597,37 @@ impl Render for RuntimeApp {
             .map(|screen| screen.title.clone())
             .or_else(|| resource.as_ref().map(|resource| humanize(&resource.table)))
             .unwrap_or_else(|| "railui".to_string());
+        let title = list_title(
+            &title,
+            matches!(self.route, Route::List { .. }) && self.list.trashed,
+        );
+        let show_trash_toggle = matches!(self.route, Route::List { .. })
+            && screen.is_some()
+            && resource
+                .as_ref()
+                .is_some_and(|resource| resource.soft_delete);
+        let trash_label = trash_toggle_label(self.list.trashed);
+        let mut header = div()
+            .h(px(56.))
+            .flex_shrink_0()
+            .px_4()
+            .flex()
+            .items_center()
+            .justify_between()
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .child(div().text_xl().font_weight(FontWeight::BOLD).child(title));
+        if show_trash_toggle {
+            header = header.child(button(
+                "toggle-trash",
+                trash_label.to_string(),
+                ButtonKind::Secondary,
+                theme,
+                cx.listener(|this: &mut RuntimeApp, _: &ClickEvent, _window, cx| {
+                    this.toggle_trash(cx);
+                }),
+            ));
+        }
 
         let mut content = div()
             .flex()
@@ -1449,18 +1637,7 @@ impl Render for RuntimeApp {
             .h_full()
             .bg(rgb(theme.bg))
             .text_color(rgb(theme.text))
-            .child(
-                div()
-                    .h(px(56.))
-                    .flex_shrink_0()
-                    .px_4()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(rgb(theme.border))
-                    .child(div().text_xl().font_weight(FontWeight::BOLD).child(title)),
-            );
+            .child(header);
 
         if let Some(error) = self.error.clone().or_else(|| self.reload_error.clone()) {
             content = content.child(
@@ -1487,6 +1664,31 @@ impl Render for RuntimeApp {
                     .pt_3()
                     .flex_shrink_0()
                     .child(notice_banner(notice, theme)),
+            );
+        }
+        if self.form.as_ref().is_some_and(|form| form.trashed) {
+            content = content.child(
+                div()
+                    .px_4()
+                    .pt_3()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_grow(1.0)
+                            .child(notice_banner(TRASHED_BANNER.to_string(), theme)),
+                    )
+                    .child(button(
+                        "restore-record",
+                        "Restore".to_string(),
+                        ButtonKind::Primary,
+                        theme,
+                        cx.listener(|this: &mut RuntimeApp, _: &ClickEvent, window, cx| {
+                            this.on_action("restore_record", window, cx);
+                        }),
+                    )),
             );
         }
 
@@ -1593,5 +1795,25 @@ mod tests {
     fn reload_notice_reports_elapsed_milliseconds() {
         assert_eq!(reload_notice(0), "Screens reloaded in 0 ms");
         assert_eq!(reload_notice(17), "Screens reloaded in 17 ms");
+    }
+
+    #[test]
+    fn trash_chrome_labels_follow_the_active_or_trash_scope() {
+        assert_eq!(list_title("Posts", false), "Posts");
+        assert_eq!(list_title("Posts", true), "Posts — Trash");
+        assert_eq!(trash_toggle_label(false), "Trash");
+        assert_eq!(trash_toggle_label(true), "Back to records");
+        assert_eq!(empty_table_message(false), "No records yet");
+        assert_eq!(empty_table_message(true), "Trash is empty");
+        assert_eq!(
+            delete_confirm_notice(false),
+            "Click delete again to confirm"
+        );
+        assert_eq!(
+            delete_confirm_notice(true),
+            "Click delete again to delete permanently"
+        );
+        assert!(TRASHED_SAVE_ERROR.contains("restore it before editing"));
+        assert!(TRASHED_BANNER.contains("in the trash"));
     }
 }

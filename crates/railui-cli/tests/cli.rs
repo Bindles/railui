@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use railui_core::load_schema;
-use railui_data::{ListQuery, Page, Repository};
+use railui_data::{DataError, FieldErrorCode, ListQuery, Page, Repository};
 use serde_json::json;
 use tempfile::tempdir;
 
@@ -70,6 +70,7 @@ fn version_and_help_exit_zero() {
         "new <PATH>",
         "--vendor",
         "generate resource",
+        "--soft-delete",
         "dev [--project",
         "studio",
         "migrate",
@@ -1098,4 +1099,867 @@ fn missing_project_and_invalid_screen_exit_codes() {
         stderr(&doctor)
     );
     assert!(!stderr(&doctor).is_empty());
+}
+
+fn migration_files(project: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(project.join("migrations"))
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.ends_with(".sql"))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn relation_generate_migrate_and_reject_invalid_targets() {
+    let dir = tempdir().unwrap();
+    let shop = new_shop(dir.path());
+    let author = run(
+        dir.path(),
+        &[
+            "generate",
+            "resource",
+            "Author",
+            "name:text:required",
+            "--project",
+            s(&shop),
+        ],
+    );
+    assert_eq!(author.status.code(), Some(0), "{}", stderr(&author));
+
+    let post = run(
+        dir.path(),
+        &[
+            "generate",
+            "resource",
+            "Post",
+            "title:text:required",
+            "author:integer:references=Author:display=name",
+            "--project",
+            s(&shop),
+        ],
+    );
+    assert_eq!(
+        post.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout(&post),
+        stderr(&post)
+    );
+    assert!(shop.join("migrations/0002_create_posts.sql").is_file());
+    let schema = load_schema(&shop).unwrap();
+    let author_field = schema.resource("Post").unwrap().field("author").unwrap();
+    assert_eq!(author_field.references.as_deref(), Some("Author"));
+    assert_eq!(author_field.display_field.as_deref(), Some("name"));
+    let migration = fs::read_to_string(shop.join("migrations/0002_create_posts.sql")).unwrap();
+    assert!(migration.contains("\"author\" INTEGER REFERENCES \"authors\"(\"id\")"));
+    assert!(
+        migration.contains("CREATE INDEX \"railui_ix_posts_author\" ON \"posts\" (\"author\");")
+    );
+    let models = fs::read_to_string(shop.join("src/generated/models.rs")).unwrap();
+    assert!(models.contains("    pub author: Option<i64>,"), "{models}");
+
+    let migrate = run(dir.path(), &["migrate", "--project", s(&shop)]);
+    assert_eq!(
+        migrate.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout(&migrate),
+        stderr(&migrate)
+    );
+    let doctor = run(dir.path(), &["doctor", "--project", s(&shop)]);
+    assert_eq!(
+        doctor.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout(&doctor),
+        stderr(&doctor)
+    );
+
+    let schema = load_schema(&shop).unwrap();
+    let mut repo = Repository::open(shop.join("railui.db"), schema).unwrap();
+    let ada = repo
+        .insert("Author", json!({"name": "Ada"}).as_object().unwrap())
+        .unwrap();
+    let ada_id = ada["id"].as_i64().unwrap();
+    let post_row = repo
+        .insert(
+            "Post",
+            json!({"title": "Hello", "author": ada_id})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(post_row["author"], json!(ada_id));
+    assert_eq!(post_row["railui_display_author"], json!("Ada"));
+    let listed = repo.list("Post", &ListQuery::default()).unwrap();
+    assert_eq!(listed.total, 1);
+    assert_eq!(listed.rows[0]["railui_display_author"], json!("Ada"));
+
+    repo.update(
+        "Author",
+        ada_id,
+        json!({"name": "Ada Lovelace"}).as_object().unwrap(),
+    )
+    .unwrap();
+    let listed = repo.list("Post", &ListQuery::default()).unwrap();
+    assert_eq!(listed.rows[0]["author"], json!(ada_id));
+    assert_eq!(
+        listed.rows[0]["railui_display_author"],
+        json!("Ada Lovelace")
+    );
+
+    let err = repo
+        .insert(
+            "Post",
+            json!({"title": "Bad", "author": 999}).as_object().unwrap(),
+        )
+        .unwrap_err();
+    match err {
+        DataError::Validation(errors) => assert!(
+            errors
+                .iter()
+                .any(|e| e.field == "author" && e.code == FieldErrorCode::MissingReference),
+            "{errors:?}"
+        ),
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let err = repo.delete("Author", ada_id).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DataError::ReferenceInUse {
+                ref resource,
+                id,
+                ref by_resource,
+                ref by_field,
+            } if resource == "Author" && id == ada_id && by_resource == "Post" && by_field == "author"
+        ),
+        "{err:?}"
+    );
+    assert!(repo.get("Author", ada_id).unwrap().is_some());
+    let post_id = post_row["id"].as_i64().unwrap();
+    assert!(repo.delete("Post", post_id).unwrap());
+    assert!(repo.delete("Author", ada_id).unwrap());
+    assert!(!repo.delete("Author", ada_id).unwrap());
+
+    let schema_before = fs::read(shop.join("schema.json")).unwrap();
+    let migrations_before = migration_files(&shop);
+    for (spec, code) in [
+        ("author:integer:references=Nope", "RAILUI_FIELD_REFERENCES"),
+        ("author:integer:display=name", "RAILUI_FIELD_REFERENCES"),
+        ("author:text:references=Author", "RAILUI_FIELD_REFERENCES"),
+    ] {
+        let out = run(
+            dir.path(),
+            &[
+                "generate",
+                "resource",
+                "Thing",
+                "title:text:required",
+                spec,
+                "--project",
+                s(&shop),
+            ],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "spec={spec} stdout={} stderr={}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert!(
+            stderr(&out).contains(code),
+            "spec={spec} expected {code} in: {}",
+            stderr(&out)
+        );
+        assert_eq!(fs::read(shop.join("schema.json")).unwrap(), schema_before);
+        assert_eq!(migration_files(&shop), migrations_before);
+    }
+}
+
+#[test]
+fn relation_default_display_and_modifier_errors() {
+    let dir = tempdir().unwrap();
+    let shop = new_shop(dir.path());
+    let author = run(
+        dir.path(),
+        &[
+            "generate",
+            "resource",
+            "Author",
+            "name:text:required",
+            "--project",
+            s(&shop),
+        ],
+    );
+    assert_eq!(author.status.code(), Some(0), "{}", stderr(&author));
+    let note = run(
+        dir.path(),
+        &[
+            "generate",
+            "resource",
+            "Note",
+            "body:text:required",
+            "author:integer:references=Author",
+            "--project",
+            s(&shop),
+        ],
+    );
+    assert_eq!(note.status.code(), Some(0), "{}", stderr(&note));
+    let schema = load_schema(&shop).unwrap();
+    let field = schema.resource("Note").unwrap().field("author").unwrap();
+    assert_eq!(field.references.as_deref(), Some("Author"));
+    assert_eq!(field.display_field, None);
+    let migration = fs::read_to_string(shop.join("migrations/0002_create_notes.sql")).unwrap();
+    assert!(migration.contains("\"author\" INTEGER REFERENCES \"authors\"(\"id\")"));
+
+    let migrate = run(dir.path(), &["migrate", "--project", s(&shop)]);
+    assert_eq!(migrate.status.code(), Some(0), "{}", stderr(&migrate));
+    let mut repo = Repository::open(shop.join("railui.db"), schema).unwrap();
+    let author = repo
+        .insert("Author", json!({"name": "Grace"}).as_object().unwrap())
+        .unwrap();
+    let author_id = author["id"].as_i64().unwrap();
+    let note = repo
+        .insert(
+            "Note",
+            json!({"body": "Note", "author": author_id})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(note["railui_display_author"], json!("Grace"));
+
+    let schema_before = fs::read(shop.join("schema.json")).unwrap();
+    let migrations_before = migration_files(&shop);
+    for spec in [
+        "author:integer:references=",
+        "author:integer:references=Author:references=Author",
+        "author:integer:display=name:display=body",
+    ] {
+        let out = run(
+            dir.path(),
+            &[
+                "generate",
+                "resource",
+                "Thing",
+                "title:text:required",
+                spec,
+                "--project",
+                s(&shop),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1), "spec={spec}");
+        assert!(
+            stderr(&out).contains("RAILUI_FIELD_SPEC"),
+            "spec={spec} stderr={}",
+            stderr(&out)
+        );
+        assert_eq!(fs::read(shop.join("schema.json")).unwrap(), schema_before);
+        assert_eq!(migration_files(&shop), migrations_before);
+    }
+}
+
+#[test]
+fn relation_alter_adds_optional_field_and_enforces_rules() {
+    let dir = tempdir().unwrap();
+    let shop = new_shop(dir.path());
+    let author = run(
+        dir.path(),
+        &[
+            "generate",
+            "resource",
+            "Author",
+            "name:text:required",
+            "email:text",
+            "--project",
+            s(&shop),
+        ],
+    );
+    assert_eq!(author.status.code(), Some(0), "{}", stderr(&author));
+    let post = run(
+        dir.path(),
+        &[
+            "generate",
+            "resource",
+            "Post",
+            "title:text:required",
+            "--project",
+            s(&shop),
+        ],
+    );
+    assert_eq!(post.status.code(), Some(0), "{}", stderr(&post));
+    let migrate = run(dir.path(), &["migrate", "--project", s(&shop)]);
+    assert_eq!(migrate.status.code(), Some(0), "{}", stderr(&migrate));
+    {
+        let schema = load_schema(&shop).unwrap();
+        let mut repo = Repository::open(shop.join("railui.db"), schema).unwrap();
+        repo.insert("Post", json!({"title": "Old"}).as_object().unwrap())
+            .unwrap();
+    }
+
+    let altered = run(
+        dir.path(),
+        &[
+            "generate",
+            "resource",
+            "Post",
+            "title:text:required",
+            "editor:integer:references=Author:display=name",
+            "--alter",
+            "--project",
+            s(&shop),
+        ],
+    );
+    assert_eq!(
+        altered.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout(&altered),
+        stderr(&altered)
+    );
+    assert!(stdout(&altered).contains("0003_alter_posts.sql"));
+    let sql = fs::read_to_string(shop.join("migrations/0003_alter_posts.sql")).unwrap();
+    assert!(sql.contains(
+        "ALTER TABLE \"posts\" ADD COLUMN \"editor\" INTEGER REFERENCES \"authors\"(\"id\");"
+    ));
+    assert!(sql.contains("CREATE INDEX \"railui_ix_posts_editor\" ON \"posts\" (\"editor\");"));
+
+    let migrate2 = run(dir.path(), &["migrate", "--project", s(&shop)]);
+    assert_eq!(
+        migrate2.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout(&migrate2),
+        stderr(&migrate2)
+    );
+    assert!(stdout(&migrate2).contains("0003_alter_posts.sql"));
+    let doctor = run(dir.path(), &["doctor", "--project", s(&shop)]);
+    assert_eq!(
+        doctor.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout(&doctor),
+        stderr(&doctor)
+    );
+    assert!(stdout(&doctor).contains("3 applied, 0 pending"));
+
+    let schema = load_schema(&shop).unwrap();
+    let editor = schema.resource("Post").unwrap().field("editor").unwrap();
+    assert_eq!(editor.references.as_deref(), Some("Author"));
+    assert_eq!(editor.display_field.as_deref(), Some("name"));
+    let mut repo = Repository::open(shop.join("railui.db"), schema).unwrap();
+    let old = repo.list("Post", &ListQuery::default()).unwrap();
+    assert_eq!(old.total, 1);
+    assert_eq!(old.rows[0]["editor"], json!(null));
+    assert_eq!(old.rows[0]["railui_display_editor"], json!(null));
+    let old_id = old.rows[0]["id"].as_i64().unwrap();
+
+    let author = repo
+        .insert(
+            "Author",
+            json!({"name": "Ada", "email": "ada@example.com"})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+    let author_id = author["id"].as_i64().unwrap();
+    repo.update(
+        "Post",
+        old_id,
+        json!({"title": "Old", "editor": author_id})
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    let listed = repo.list("Post", &ListQuery::default()).unwrap();
+    assert_eq!(listed.rows[0]["railui_display_editor"], json!("Ada"));
+    let err = repo
+        .update(
+            "Post",
+            old_id,
+            json!({"title": "Old", "editor": 999}).as_object().unwrap(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DataError::Validation(ref errors)
+                if errors.iter().any(|e| e.field == "editor" && e.code == FieldErrorCode::MissingReference)
+        ),
+        "{err:?}"
+    );
+
+    let repeat = run(
+        dir.path(),
+        &[
+            "generate",
+            "resource",
+            "Post",
+            "title:text:required",
+            "editor:integer:references=Author:display=name",
+            "--alter",
+            "--project",
+            s(&shop),
+        ],
+    );
+    assert_eq!(repeat.status.code(), Some(0), "{}", stderr(&repeat));
+    assert!(!stdout(&repeat).contains("created"), "{}", stdout(&repeat));
+    let omit = run(
+        dir.path(),
+        &[
+            "generate",
+            "resource",
+            "Post",
+            "title:text:required",
+            "editor:integer",
+            "--alter",
+            "--project",
+            s(&shop),
+        ],
+    );
+    assert_eq!(omit.status.code(), Some(0), "{}", stderr(&omit));
+    assert!(!stdout(&omit).contains("created"), "{}", stdout(&omit));
+    let schema = load_schema(&shop).unwrap();
+    let editor = schema.resource("Post").unwrap().field("editor").unwrap();
+    assert_eq!(editor.references.as_deref(), Some("Author"));
+    assert_eq!(editor.display_field.as_deref(), Some("name"));
+
+    let schema_before = fs::read(shop.join("schema.json")).unwrap();
+    let migrations_before = migration_files(&shop);
+    for extra in [
+        "reviewer:integer:required:references=Author:display=name",
+        "reviewer:integer:references=Author:display=name:default=1",
+    ] {
+        let out = run(
+            dir.path(),
+            &[
+                "generate",
+                "resource",
+                "Post",
+                "title:text:required",
+                "editor:integer:references=Author:display=name",
+                extra,
+                "--alter",
+                "--project",
+                s(&shop),
+            ],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "extra={extra} stdout={} stderr={}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert!(
+            stderr(&out).contains("RAILUI_ALTER_RELATION_ADD"),
+            "extra={extra} stderr={}",
+            stderr(&out)
+        );
+        assert_eq!(fs::read(shop.join("schema.json")).unwrap(), schema_before);
+        assert_eq!(migration_files(&shop), migrations_before);
+    }
+
+    let writer = run(
+        dir.path(),
+        &[
+            "generate",
+            "resource",
+            "Writer",
+            "name:text:required",
+            "--project",
+            s(&shop),
+        ],
+    );
+    assert_eq!(writer.status.code(), Some(0), "{}", stderr(&writer));
+    let schema_before = fs::read(shop.join("schema.json")).unwrap();
+    let migrations_before = migration_files(&shop);
+    let changed = run(
+        dir.path(),
+        &[
+            "generate",
+            "resource",
+            "Post",
+            "title:text:required",
+            "editor:integer:references=Writer:display=name",
+            "--alter",
+            "--project",
+            s(&shop),
+        ],
+    );
+    assert_eq!(changed.status.code(), Some(1), "{}", stderr(&changed));
+    assert!(
+        stderr(&changed).contains("RAILUI_ALTER_UNSUPPORTED_FIELD"),
+        "{}",
+        stderr(&changed)
+    );
+    assert_eq!(fs::read(shop.join("schema.json")).unwrap(), schema_before);
+    assert_eq!(migration_files(&shop), migrations_before);
+}
+
+#[test]
+fn relation_alter_display_only_without_references_preserves_target() {
+    let dir = tempdir().unwrap();
+    let shop = new_shop(dir.path());
+    for args in [
+        vec![
+            "generate",
+            "resource",
+            "Author",
+            "name:text:required",
+            "email:text",
+            "--project",
+            s(&shop),
+        ],
+        vec![
+            "generate",
+            "resource",
+            "Post",
+            "title:text:required",
+            "author:integer:references=Author:display=name",
+            "--project",
+            s(&shop),
+        ],
+    ] {
+        let out = run(dir.path(), &args);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stdout={} stderr={}",
+            stdout(&out),
+            stderr(&out)
+        );
+    }
+    let migrate = run(dir.path(), &["migrate", "--project", s(&shop)]);
+    assert_eq!(migrate.status.code(), Some(0), "{}", stderr(&migrate));
+
+    let migrations_before = migration_files(&shop);
+    let changed = run(
+        dir.path(),
+        &[
+            "generate",
+            "resource",
+            "Post",
+            "title:text:required",
+            "author:integer:display=email",
+            "--alter",
+            "--project",
+            s(&shop),
+        ],
+    );
+    assert_eq!(
+        changed.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout(&changed),
+        stderr(&changed)
+    );
+    assert_eq!(migration_files(&shop), migrations_before);
+    let schema = load_schema(&shop).unwrap();
+    let author = schema.resource("Post").unwrap().field("author").unwrap();
+    assert_eq!(author.references.as_deref(), Some("Author"));
+    assert_eq!(author.display_field.as_deref(), Some("email"));
+    let doctor = run(dir.path(), &["doctor", "--project", s(&shop)]);
+    assert_eq!(
+        doctor.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout(&doctor),
+        stderr(&doctor)
+    );
+
+    let mut repo = Repository::open(shop.join("railui.db"), schema).unwrap();
+    let author = repo
+        .insert(
+            "Author",
+            json!({"name": "Ada", "email": "ada@example.com"})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+    let post = repo
+        .insert(
+            "Post",
+            json!({"title": "Hello", "author": author["id"]})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(post["railui_display_author"], json!("ada@example.com"));
+
+    // The same display-only spec is refused on a plain integer or a new field.
+    let note = run(
+        dir.path(),
+        &[
+            "generate",
+            "resource",
+            "Note",
+            "body:text:required",
+            "author:integer",
+            "--project",
+            s(&shop),
+        ],
+    );
+    assert_eq!(note.status.code(), Some(0), "{}", stderr(&note));
+    let schema_before = fs::read(shop.join("schema.json")).unwrap();
+    let migrations_before = migration_files(&shop);
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["body:text:required", "author:integer:display=email"],
+        vec![
+            "body:text:required",
+            "author:integer",
+            "reviewer:integer:display=email",
+        ],
+    ];
+    for specs in cases {
+        let mut args = vec!["generate", "resource", "Note"];
+        args.extend(specs);
+        args.extend(["--alter", "--project", s(&shop)]);
+        let out = run(dir.path(), &args);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "stdout={} stderr={}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert!(
+            stderr(&out).contains("RAILUI_FIELD_REFERENCES"),
+            "stderr={}",
+            stderr(&out)
+        );
+        assert_eq!(fs::read(shop.join("schema.json")).unwrap(), schema_before);
+        assert_eq!(migration_files(&shop), migrations_before);
+    }
+}
+
+#[test]
+fn generate_resource_soft_delete_flag_creates_alters_and_preserves() {
+    let dir = tempdir().unwrap();
+    let shop = new_shop(dir.path());
+    let specs = [
+        "title:text:required:unique:searchable",
+        "body:long_text:searchable",
+    ];
+    let created = run(
+        dir.path(),
+        &[
+            "generate",
+            "resource",
+            "Post",
+            specs[0],
+            specs[1],
+            "--soft-delete",
+            "--project",
+            s(&shop),
+        ],
+    );
+    assert_eq!(
+        created.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout(&created),
+        stderr(&created)
+    );
+    assert!(
+        load_schema(&shop)
+            .unwrap()
+            .resource("Post")
+            .unwrap()
+            .soft_delete
+    );
+    let create_sql = fs::read_to_string(shop.join("migrations/0001_create_posts.sql")).unwrap();
+    assert!(create_sql.contains("\"deleted_at\" TEXT"), "{create_sql}");
+    assert!(create_sql.contains("\"restored_at\" TEXT"), "{create_sql}");
+    assert!(
+        create_sql.contains("CREATE UNIQUE INDEX \"railui_uq_posts_title\" ON \"posts\" (\"title\") WHERE \"deleted_at\" IS NULL;"),
+        "{create_sql}"
+    );
+    let models = fs::read_to_string(shop.join("src/generated/models.rs")).unwrap();
+    assert!(
+        models.contains("    pub deleted_at: Option<String>,"),
+        "{models}"
+    );
+    let migrate = run(dir.path(), &["migrate", "--project", s(&shop)]);
+    assert_eq!(migrate.status.code(), Some(0), "{}", stderr(&migrate));
+    {
+        let schema = load_schema(&shop).unwrap();
+        let mut repo = Repository::open(shop.join("railui.db"), schema).unwrap();
+        let row = repo
+            .insert(
+                "Post",
+                json!({"title": "Trash me", "body": "body"})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        let id = row["id"].as_i64().unwrap();
+        assert!(repo.delete("Post", id).unwrap());
+        assert_eq!(repo.list("Post", &ListQuery::default()).unwrap().total, 0);
+        assert_eq!(
+            repo.list_trashed("Post", &ListQuery::default())
+                .unwrap()
+                .total,
+            1
+        );
+        assert!(repo.get_any("Post", id).unwrap().is_some());
+        assert!(repo.restore("Post", id).unwrap());
+        assert_eq!(repo.list("Post", &ListQuery::default()).unwrap().total, 1);
+    }
+
+    // Omitting --soft-delete on alter preserves the existing setting.
+    let preserved = run(
+        dir.path(),
+        &[
+            "generate",
+            "resource",
+            "Post",
+            specs[0],
+            specs[1],
+            "--alter",
+            "--project",
+            s(&shop),
+        ],
+    );
+    assert_eq!(
+        preserved.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout(&preserved),
+        stderr(&preserved)
+    );
+    assert!(!stdout(&preserved).contains("0002_alter_posts.sql"));
+    assert!(
+        load_schema(&shop)
+            .unwrap()
+            .resource("Post")
+            .unwrap()
+            .soft_delete
+    );
+
+    // Enabling soft delete on an existing resource rebuilds unique indexes.
+    let tag = run(
+        dir.path(),
+        &[
+            "generate",
+            "resource",
+            "Tag",
+            "name:text:required:unique",
+            "--project",
+            s(&shop),
+        ],
+    );
+    assert_eq!(tag.status.code(), Some(0), "{}", stderr(&tag));
+    let tag_sql = fs::read_to_string(shop.join("migrations/0002_create_tags.sql")).unwrap();
+    assert!(
+        tag_sql.contains("CREATE UNIQUE INDEX \"railui_uq_tags_name\" ON \"tags\" (\"name\");"),
+        "{tag_sql}"
+    );
+    assert!(!tag_sql.contains("deleted_at"));
+    let before_alter = run(dir.path(), &["migrate", "--project", s(&shop)]);
+    assert_eq!(
+        before_alter.status.code(),
+        Some(0),
+        "{}",
+        stderr(&before_alter)
+    );
+    let existing_id;
+    {
+        let schema = load_schema(&shop).unwrap();
+        let mut repo = Repository::open(shop.join("railui.db"), schema).unwrap();
+        let row = repo
+            .insert("Tag", json!({"name": "news"}).as_object().unwrap())
+            .unwrap();
+        existing_id = row["id"].as_i64().unwrap();
+    }
+    let enabled = run(
+        dir.path(),
+        &[
+            "generate",
+            "resource",
+            "Tag",
+            "name:text:required:unique",
+            "--alter",
+            "--soft-delete",
+            "--project",
+            s(&shop),
+        ],
+    );
+    assert_eq!(
+        enabled.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout(&enabled),
+        stderr(&enabled)
+    );
+    assert!(
+        stdout(&enabled).contains("0003_alter_tags.sql"),
+        "{}",
+        stdout(&enabled)
+    );
+    assert!(
+        load_schema(&shop)
+            .unwrap()
+            .resource("Tag")
+            .unwrap()
+            .soft_delete
+    );
+    let alter_sql = fs::read_to_string(shop.join("migrations/0003_alter_tags.sql")).unwrap();
+    assert!(
+        alter_sql.contains("ALTER TABLE \"tags\" ADD COLUMN \"deleted_at\" TEXT;"),
+        "{alter_sql}"
+    );
+    assert!(
+        alter_sql.contains("ALTER TABLE \"tags\" ADD COLUMN \"restored_at\" TEXT;"),
+        "{alter_sql}"
+    );
+    assert!(
+        alter_sql.contains("DROP INDEX IF EXISTS \"railui_uq_tags_name\";"),
+        "{alter_sql}"
+    );
+    assert!(
+        alter_sql.contains("CREATE UNIQUE INDEX \"railui_uq_tags_name\" ON \"tags\" (\"name\") WHERE \"deleted_at\" IS NULL;"),
+        "{alter_sql}"
+    );
+    let migrate = run(dir.path(), &["migrate", "--project", s(&shop)]);
+    assert_eq!(migrate.status.code(), Some(0), "{}", stderr(&migrate));
+    {
+        let schema = load_schema(&shop).unwrap();
+        let mut repo = Repository::open(shop.join("railui.db"), schema).unwrap();
+        let existing = repo.get("Tag", existing_id).unwrap().unwrap();
+        assert!(existing["deleted_at"].is_null());
+        assert!(existing["restored_at"].is_null());
+        assert!(repo.delete("Tag", existing_id).unwrap());
+        assert!(repo.get("Tag", existing_id).unwrap().is_none());
+        let replacement = repo
+            .insert("Tag", json!({"name": "news"}).as_object().unwrap())
+            .unwrap();
+        let replacement_id = replacement["id"].as_i64().unwrap();
+        assert!(
+            matches!(
+                repo.restore("Tag", existing_id).unwrap_err(),
+                DataError::Unique { resource, field } if resource == "Tag" && field == "name"
+            ),
+            "restoring a trashed duplicate must fail with Unique"
+        );
+        assert!(repo.delete("Tag", replacement_id).unwrap());
+        assert!(repo.restore("Tag", existing_id).unwrap());
+        assert_eq!(repo.list("Tag", &ListQuery::default()).unwrap().total, 1);
+    }
+
+    let rejected = run(
+        dir.path(),
+        &["generate", "--soft-delete", "--project", s(&shop)],
+    );
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(
+        stderr(&rejected).contains("only valid with `generate resource`"),
+        "{}",
+        stderr(&rejected)
+    );
 }

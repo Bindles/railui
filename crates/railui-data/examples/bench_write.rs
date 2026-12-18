@@ -19,6 +19,7 @@ fn bench_schema() -> Schema {
         resources: vec![Resource {
             name: "Post".to_string(),
             table: "posts".to_string(),
+            soft_delete: false,
             fields: vec![
                 Field {
                     name: "title".to_string(),
@@ -28,6 +29,8 @@ fn bench_schema() -> Schema {
                     searchable: true,
                     in_list: true,
                     search_weight: 1.0,
+                    references: None,
+                    display_field: None,
                     label: None,
                     default: None,
                 },
@@ -39,6 +42,8 @@ fn bench_schema() -> Schema {
                     searchable: true,
                     in_list: false,
                     search_weight: 1.0,
+                    references: None,
+                    display_field: None,
                     label: None,
                     default: None,
                 },
@@ -50,6 +55,8 @@ fn bench_schema() -> Schema {
                     searchable: false,
                     in_list: true,
                     search_weight: 1.0,
+                    references: None,
+                    display_field: None,
                     label: None,
                     default: Some(Value::Bool(false)),
                 },

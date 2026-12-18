@@ -423,7 +423,13 @@ fn unknown_resources_and_bad_identifiers_are_rejected() {
             "expected reject for {bad:?}"
         );
     }
-    for reserved in ["id", "created_at", "updated_at"] {
+    for reserved in [
+        "id",
+        "created_at",
+        "updated_at",
+        "deleted_at",
+        "restored_at",
+    ] {
         assert!(matches!(
             sql::validate_field_ident(reserved),
             Err(DataError::UnsafeIdentifier(_))
@@ -438,6 +444,7 @@ fn unknown_resources_and_bad_identifiers_are_rejected() {
         resources: vec![Resource {
             name: "Bad".into(),
             table: "Bad-Table".into(),
+            soft_delete: false,
             fields: vec![Field {
                 name: "name".into(),
                 ty: FieldType::Text,
@@ -446,6 +453,8 @@ fn unknown_resources_and_bad_identifiers_are_rejected() {
                 searchable: false,
                 in_list: true,
                 search_weight: 1.0,
+                references: None,
+                display_field: None,
                 label: None,
                 default: None,
             }],

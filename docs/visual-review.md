@@ -215,3 +215,64 @@ selection/drag/resize/conflict visuals that the earlier review listed as
 unreviewed; pointer feel, input methods, accessibility, and real-desktop
 behavior remain unverified and should be checked by a person before treating
 the visuals as production-ready.
+
+## 2026-12-18 post-1.0 schema and runtime list review
+
+Reviewed by: Buffy (coding agent) on 2026-12-18 from fresh captures produced by
+`scripts/capture_review.py` (runtime list, runtime new/edit/error, Studio
+selected/drag/resize/conflict), a temporary dialog-capture script (Studio New
+resource, Add field, Rename table, New screen), and the existing
+`studio_smoke.py` close-prompt capture. All ran as X11 clients under Xwayland
+in isolated headless Sway sessions at the default window sizes (runtime
+1240×800, Studio 1400×900). This is an agent screenshot review, not a human
+usability study.
+
+| File | State | What it shows |
+|---|---|---|
+| `runtime-list-1240x800.png` | Roadmap example `tasks.list` with seeded SQLite rows | Sidebar with `roadmap` and `Tasks`; `Tasklist / Roadmap` title; Search tasks field; New Task button; Title, Phase, Status, Priority columns with 14 readable rows; helper text below the table |
+| `studio-selected-1400x900.png` (refreshed) | Studio with the new Schema panel and Search selected | Screens New/Rename/Delete; + Resource; `Post (posts)` with + Field and Rename table; components; canvas with Search selection outline and handles; inspector |
+| `studio-drag-1400x900.png` (refreshed) | Studio mid-drag with the Schema panel | Same layout with the drag target near the bottom; Saved badge; inspector and Layers stay on Search |
+| `studio-resize-1400x900.png` (refreshed) | Studio mid-resize with the Schema panel | Preview widened two columns; handles on the new bounds; Saved badge |
+| `studio-conflict-1400x900.png` (refreshed) | Studio conflict with the Schema panel | Red Unsaved badge; red `File changed on disk. Choose Overwrite or Discard.` status with both buttons; Schema panel still visible |
+| `studio-new-resource-1400x900.png` | New resource dialog | Title, Resource name, Table (optional), First field name, Type: text button with hint, description line, Cancel and Create resource |
+| `studio-add-field-1400x900.png` | Add field dialog | Title, `Resource: Post`, Field name, Default (optional), Type: text button, Required/Unique/In list/Searchable toggles, helper copy, Cancel and Add field |
+| `studio-rename-table-1400x900.png` | Rename table dialog | Title, explanation of screen-id/file moves and SQLite/FTS rename, New table name input prefilled `posts`, helper copy, Cancel and Rename table |
+| `studio-new-screen-1400x900.png` | New screen dialog | Title and missing default screen choice `Post — new screen` with Cancel |
+| `studio-close-prompt-1400x900.png` | Studio dirty-close prompt (existing capture, re-viewed) | Dimmed Studio with centered Unsaved changes dialog and Save & Close / Discard & Close / Cancel |
+
+### What was reviewed
+
+- **Runtime list (`runtime-list-1240x800.png`)**: The default-size list is
+  readable with no clipped headers or row text, the search field and New Task
+  button sit cleanly on one row, and the table fits the content width.
+- **Studio with the Schema panel (`studio-selected-1400x900.png`)**: The new
+  Screens actions and Schema panel fit above the component palette without
+  clipping. All seven component kinds and Layers remain visible. The `+ Field`
+  and `Rename table` buttons on the `Post (posts)` row fit at 1400×900; the
+  Rename table label sits close to the panel edge, so a non-blocking polish
+  watch item is to keep those labels short if more actions are added.
+- **Schema dialogs**: All four dialogs are legible, centered over the dimmed
+  Studio, and fit inside 1400×900 without clipping. Field labels, inputs, type
+  buttons, flag toggles, descriptive copy, and primary/cancel actions are all
+  visible. The New screen dialog shows the single missing screen choice.
+- **Refreshed Studio states (drag, resize, conflict)**: The earlier findings
+  hold with the Schema panel in place; no new overlap or clipping was seen.
+
+### Not verified in this review
+
+- Native runtime chrome for relations (joined display cells, missing-reference
+  errors) and soft delete/trash (Trash toggle, restored banner, purge
+  confirmation) was not captured in a native window; those features are
+  covered by automated tests, and the browser demo on the site simulates them.
+- Live keyboard/drag interaction inside the new schema dialogs (they have
+  state tests plus these static captures); pointer feel, focus rings, IME,
+  high-DPI scaling, and screen readers remain unverified.
+- Runtime delete confirmation, custom action banners, and search/sort/paging
+  feedback were not re-captured.
+
+### Outcome
+
+No blocking visual defect was found in the 2026-12-18 captures. The only
+layout observation is the tight `Rename table` label in the Schema row. Native
+soft-delete/trash and relation-cell visuals remain unverified and should be
+checked by a person before relying on them.

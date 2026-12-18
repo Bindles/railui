@@ -12,7 +12,7 @@ railui-cli ──> railui-codegen ──> railui-core
     └──> railui-data ──> railui-core
 
 railui-runtime ──> railui-core, railui-data, railui-ui
-railui-studio  ──> railui-core, railui-ui
+railui-studio  ──> railui-core, railui-codegen, railui-ui
 railui-ui      ──> GPUI 0.3.0, gpui-component 1.0.0, railui-core
 
 The CLI launches the generated app and Studio as child processes.
@@ -20,12 +20,12 @@ The CLI launches the generated app and Studio as child processes.
 
 | Crate | Responsibility |
 |---|---|
-| `railui-core` | Schema and screen document types, JSON parsing, validation, grid geometry, file loaders, atomic writes. No GPUI and no SQLite. |
-| `railui-data` | One SQLite connection, migrations, validation, CRUD, unique checks, FTS5 search, sorting, paging, benchmark. |
-| `railui-codegen` | Project scaffold (including optional `--vendor` framework crates), field-spec parser, default screens, migration SQL, generated Rust models. |
+| `railui-core` | Schema and screen document types, JSON parsing, validation (including relation targets, display resolution, and the `soft_delete` flag), grid geometry, file loaders, atomic writes. No GPUI and no SQLite. |
+| `railui-data` | One SQLite connection, migrations, validation, CRUD, soft delete/trash and restore/purge, relation checks and joined display, unique checks, FTS5 search, sorting, paging, benchmark. |
+| `railui-codegen` | Project scaffold (including optional `--vendor` framework crates), field-spec parser, default screens, migration SQL (including relation constraints, soft-delete columns, partial unique indexes, and table-rename migrations that rebuild generated indexes/triggers/FTS), generated Rust models. |
 | `railui-ui` | Pins GPUI and gpui-component. Theme, grid-to-pixel math, buttons, banners, text input helpers, static preview renderer. No SQL. |
-| `railui-runtime` | Resolves the project folder, loads a project, applies migrations, checks schema/database match, opens the GPUI window, renders interactive screens, runs actions, watches screen files and schema changes. |
-| `railui-studio` | Separate builder binary. Pure `StudioState` for editing, history, recovery snapshots, plus a GPUI window with keyboard shortcuts, palette, canvas, inspector, save, and an unsaved-close prompt. |
+| `railui-runtime` | Resolves the project folder, loads a project, applies migrations, checks schema/database match, opens the GPUI window, renders interactive screens (including trash controls for soft-delete resources), runs actions, watches screen files and schema changes. |
+| `railui-studio` | Separate builder binary. Pure `StudioState` for editing, history, recovery snapshots, screen management, resource-table renames that move screen ids/files, and additive schema edits through codegen, plus a GPUI window with keyboard shortcuts, palette, canvas, inspector, dialogs, save, and an unsaved-close prompt. |
 | `railui-cli` | The `railui` command. Coordinates codegen, data, and child processes (`new --vendor` supports vendored framework crates). |
 
 Only `railui-ui` lists GPUI crates directly. `railui-runtime` and
@@ -76,16 +76,30 @@ and up to 8 ancestor levels).
 ## Resource pipeline
 
 1. `railui generate resource Post ...` parses field specs into `railui_core::Field`
-   values and validates a candidate `Schema`. With `--alter`, it updates an
-   existing resource and plans additive fields, unique-index changes, and FTS5
-   rebuild/drop of both search indexes when searchable fields change. Weight
-   changes update `schema.json` without a migration.
-2. `railui-codegen` writes the next create or alter migration SQL, missing
-   default screens (create only), `schema.json`, and generated models.
+   values (including relation `references` and `display_field` modifiers),
+   accepts `--soft-delete`, and validates a candidate `Schema`, including
+   relation targets and display fields. With `--alter`, it updates an existing
+   resource and plans additive fields (new relation fields must be optional
+   without a default), unique-index changes, relation `REFERENCES`
+   columns/indexes, soft-delete enabling (`deleted_at`/`restored_at` columns
+   and partial unique-index rebuilds; omitting `--soft-delete` preserves the
+   stored setting), and FTS5 rebuild/drop of both search indexes when
+   searchable fields change. Weight changes and `display_field`-only changes
+   update `schema.json` without a migration; changing `references` on an
+   existing field is refused.
+2. `railui-codegen` writes the next create, alter, or rename migration SQL
+   (including relation `REFERENCES` constraints, `railui_ix_*` indexes,
+   nullable soft-delete columns, and partial unique indexes when `soft_delete`
+   is true; table renames drop and recreate generated indexes, triggers, and
+   FTS objects around `ALTER TABLE`), missing default screens (create only),
+   `schema.json`, and generated models (with optional `deleted_at`/`restored_at`
+   fields for soft-delete resources). `rename_resource_table` also rewrites the
+   resource's existing screen ids and file names to the new table.
 3. On startup, `railui-runtime` loads and validates `schema.json` and every
    screen before opening a window. It applies pending migrations from
    `migrations/`, then checks that each resource's table and columns exist in
-   the database; a mismatch stops startup with a `railui migrate` hint.
+   the database (including `deleted_at` and `restored_at` for soft-delete
+   resources); a mismatch stops startup with a `railui migrate` hint.
 4. Screens are looked up by convention: `<table>.list`, `<table>.new`, and
    `<table>.edit`. Clicking a row opens `.edit`; the new-record button opens
    `.new`; a successful save returns to `.list`.
@@ -105,6 +119,13 @@ They are not required by the runtime to draw CRUD screens.
   format, defaults, read-only system fields, and unique values. Every value is
   bound as a SQL parameter. Identifiers are checked against the schema and
   quoted; user text never becomes an identifier.
+- Relation targets are checked inside insert/update transactions; a missing
+  target returns a validation field error with code `MissingReference`. Delete
+  checks every relation field in the schema that targets the resource and
+  deletes in one transaction, returning `ReferenceInUse` if a reference is
+  found; self-references exclude the row being deleted. SQLite foreign keys are
+  enabled on each connection as a safety net, with the default `NO ACTION`
+  delete rule.
 - Search uses FTS5 external-content tables with insert, update, and delete
   triggers. Generated migrations create two indexes over the searchable text
   fields: `unicode61 remove_diacritics 2` for normal prefix search and
@@ -124,6 +145,23 @@ They are not required by the runtime to draw CRUD screens.
   searchable field's `search_weight` (default `1.0`), then `id DESC`. The scan
   fallback uses a coarse weighted field-match score. Explicit sorts add `id`
   as a tiebreaker and override relevance.
+- Relation selects add one correlated subquery per relation field (alias
+  `railui_ref_<field>`) and return a derived record key
+  `railui_display_<field>` with the target display value in list, search,
+  paging, sort, get, insert, and update results. The key is read-only and is
+  not a stored column or declared field. Generated relation indexes
+  (`railui_ix_<table>_<field>`) hold the target id. Relation join and
+  delete-check cost on large tables is not benchmarked. See
+  [relations.md](relations.md).
+- Soft-delete resources store nullable `deleted_at` and `restored_at` columns.
+  Active `list`/`count`/`get` and FTS count/page queries filter on
+  `deleted_at IS NULL`; `list_trashed` and `get_any` expose trash rows,
+  `delete` sets `deleted_at`, `restore` clears it and records `restored_at`
+  after checking active unique conflicts, and `purge` hard-deletes with the
+  same reference guard. Unique indexes are partial (`WHERE "deleted_at" IS
+  NULL`). References to trashed targets count as missing on insert/update.
+  `deleted_at` and `restored_at` are reserved, read-only system fields. See
+  [soft-delete.md](soft-delete.md).
 - Timestamps are generated by SQLite `strftime` in UTC with millisecond
   precision. Datetime field input is parsed as RFC 3339 and normalized to UTC.
 
@@ -142,9 +180,15 @@ They are not required by the runtime to draw CRUD screens.
   nodes, while Studio uses the static preview renderer plus its own selection
   and drag overlay. Both use the same theme, grid math, and node bounds.
 - List screens use a virtualized table, a search input, sortable headers, and
-  a paged row cache. Form screens build one input state per field when the
-  screen opens; boolean fields use a clickable checkbox row. Saving converts
-  form text to JSON values, then calls the repository.
+  a paged row cache. Relation columns show the joined `railui_display_<field>`
+  value, falling back to `#<id>` and then `—`. Soft-delete resources add a
+  header `Trash` / `Back to records` toggle, a ` — Trash` title, and
+  `Trash is empty`; trashed edit screens show a banner, a `Restore` button,
+  block Save, and make Delete confirm a permanent purge. Form screens build
+  one input state per field when the screen opens; boolean fields use a
+  clickable checkbox row. Form screens still edit a relation's numeric id as
+  text (no picker or dropdown). Saving converts form text to JSON values, then
+  calls the repository.
 - Errors, validation messages, and notices appear in a banner above content.
   A missing custom action shows `Unknown action: <name>` without panicking.
 - Sync custom actions run on the UI thread. `ActionRegistry::register_async`
@@ -214,8 +258,14 @@ and inspector text fields to state calls, then paints the result.
 - Studio keyboard shortcuts: `Ctrl+S` save, `Ctrl+Z` undo, `Ctrl+Shift+Z` or
   `Ctrl+Y` redo, Delete/Backspace delete selected node, Escape cancel drag or
   clear selection. While an input has focus only `Ctrl+S` is intercepted.
-- Last-screen preference is stored in `.railui/studio.json`. Studio does not
-  edit schemas or create, rename, or delete screen files.
+- Last-screen preference is stored in `.railui/studio.json`. Studio can create
+  missing default screens from codegen, rename a screen title, delete the open
+  screen (not the last one), and add resources or fields. Screen and schema
+  changes go through `railui-codegen`, so migrations, defaults screens, and
+  generated models stay consistent; schema edits require a saved screen and an
+  unchanged `schema.json`, and migrations still run through `railui migrate`
+  with an app restart. Removing or renaming resources/fields and editing
+  relations or soft-delete settings are not supported in Studio.
 
 ## Process and build flow
 

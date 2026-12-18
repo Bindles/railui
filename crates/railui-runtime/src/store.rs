@@ -73,6 +73,10 @@ impl RuntimeStore {
             expected.extend(resource.fields.iter().map(|field| field.name.clone()));
             expected.push("created_at".to_string());
             expected.push("updated_at".to_string());
+            if resource.soft_delete {
+                expected.push("deleted_at".to_string());
+                expected.push("restored_at".to_string());
+            }
             let missing: Vec<String> = expected
                 .into_iter()
                 .filter(|column| !columns.iter().any(|existing| existing == column))
@@ -97,8 +101,16 @@ impl RuntimeStore {
         self.repo.list(resource, query)
     }
 
+    pub fn list_trashed(&self, resource: &str, query: &ListQuery) -> Result<ListResult, DataError> {
+        self.repo.list_trashed(resource, query)
+    }
+
     pub fn get(&self, resource: &str, id: i64) -> Result<Option<Record>, DataError> {
         self.repo.get(resource, id)
+    }
+
+    pub fn get_any(&self, resource: &str, id: i64) -> Result<Option<Record>, DataError> {
+        self.repo.get_any(resource, id)
     }
 
     pub fn insert(&mut self, resource: &str, values: &Record) -> Result<Record, DataError> {
@@ -116,6 +128,14 @@ impl RuntimeStore {
 
     pub fn delete(&self, resource: &str, id: i64) -> Result<bool, DataError> {
         self.repo.delete(resource, id)
+    }
+
+    pub fn restore(&mut self, resource: &str, id: i64) -> Result<bool, DataError> {
+        self.repo.restore(resource, id)
+    }
+
+    pub fn purge(&mut self, resource: &str, id: i64) -> Result<bool, DataError> {
+        self.repo.purge(resource, id)
     }
 }
 

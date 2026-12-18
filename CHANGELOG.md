@@ -3,6 +3,175 @@
 All notable changes to railui are documented here. The project follows a
 simple `MAJOR.MINOR.PATCH` scheme during its early life.
 
+## Unreleased — Studio screens and schema editing (2026-12-18)
+
+Completed 19 of the 27 post-1.0 roadmap candidates and made partial progress
+on 2 more; the tasklist seed now has 28 done and 8 planned tasks. Workspace
+tests: 170 passed, 0 failed.
+
+### Added and changed
+
+- **Studio screens and schema editing:** Studio now has **New**, **Rename**,
+  and **Delete** screen actions. New lists missing default screens
+  (`<table>.list`, `.new`, `.edit`) for loaded resources and writes the chosen
+  one through `railui_codegen::render_default_screens`, then opens it. Rename
+  edits the screen title and marks the screen dirty for Save. Delete confirms,
+  removes the screen file and its recovery snapshot, and opens the next
+  remaining screen; it refuses dirty screens, changed-on-disk files
+  (`ExternalChange`), and deleting the last screen (`LastScreen`).
+  The new **Schema** panel lists resources and fields and provides **+
+  Resource** (name, optional table, first field, type), **+ Field** (name,
+  optional default, type, Required/Unique/Searchable/In list flags), and
+  **Rename table** dialogs. Resource and field dialogs call
+  `railui_codegen::generate_resource` or `alter_resource`, so `schema.json`,
+  migrations, generated models, and default screens for new resources stay
+  consistent. **Rename table** calls new
+  `railui_codegen::rename_resource_table`: it rewrites the resource's screen
+  ids and files from `<old_table>.<kind>` to `<new_table>.<kind>`, updates
+  `schema.json`, writes a `NNNN_rename_<old_table>.sql` migration that drops
+  old generated triggers/FTS/indexes, renames the SQLite table with
+  `ALTER TABLE`, and recreates those objects under the new name, then
+  regenerates models. Existing rows and search data are preserved after
+  migration, and the open screen moves to its new id when needed. Studio
+  checks that `schema.json` has not changed on disk (`SchemaChanged`), requires
+  a clean current screen, and re-reads schema and screen entries from disk if a
+  codegen write fails partway through so state is not stale. Default parsing,
+  flag rules, and field type cycling moved to GPUI-free `FieldDraft` helpers
+  with tests. Migrations are not applied: run `railui migrate` and restart the
+  app. Limits: schema panel edits are additive except table rename (no
+  resource/field delete, field type/required/default changes, relation
+  metadata, soft delete, or search-weight editing), screen ids cannot be added
+  beyond the three defaults or renamed independently. The new dialogs and
+  refreshed Studio states were captured in a live window and reviewed on
+  2026-12-18 (see `docs/visual-review.md`). `railui-studio` now depends on
+  `railui-codegen`. Expanded `crates/railui-studio/tests/workspace.rs` to 7
+  state integration tests: screen create/switch/guards, title rename/delete/
+  guards, resource creation with migrations/screens/models, additive field
+  edits with validation/schema-change guards, `FieldDraft` default parsing and
+  type cycling, table rename with screen moves, guards, migration SQL, row and
+  FTS preservation and old-recovery cleanup, plus partial-failure state resync.
+  Captured and reviewed fresh native screenshots: default-size runtime list,
+  Studio with the Schema panel, New resource, Add field, Rename table, and New
+  screen dialogs (`docs/screenshots/`, `docs/visual-review.md`).
+  Docs: updated `docs/studio.md`, `docs/architecture.md`, `docs/limitations.md`,
+  `docs/cli.md`, `docs/quickstart.md`, `README.md`, `docs/ROADMAP.md`,
+  `docs/tasklist.md`, `examples/roadmap/README.md`, and the tasklist seed.
+
+- **Website, live demo, and screenshots:** added `website/` with the project
+  page, a browser simulation of the runtime and Studio (`demo.html`), the
+  how-and-why page, and the field-notes blog; published to Freebuff Sites at
+  <https://railui-z11tqg.freebuff.site/> (site ID and routes recorded in
+  `docs/website.md`) and mirrored in the GitHub Pages site. Refreshed
+  `docs/screenshots/` with default-size runtime list and Studio schema-dialog
+  captures, and recorded the review in `docs/visual-review.md`.
+
+### Still planned
+
+The tasklist keeps 8 candidates planned: Watcher hardening (other
+compositors), Reload latency checks (slower machines), IME/clipboard/focus/
+date-picker checks, Rust action hot swap, idle memory below 100 MB,
+multi-select and guides, more node kinds, and multiple windows/tabs. Studio
+screen/schema dialogs have headless state tests and live screenshot captures
+(`docs/visual-review.md`). Native runtime soft-delete/trash and relation-cell
+chrome were not captured in a live window. Other unverified limits listed in
+earlier entries remain.
+
+## Unreleased — soft delete and trash (2026-12-18)
+
+Completed 18 of the 27 post-1.0 roadmap candidates and made partial progress
+on 2 more; the tasklist seed now has 27 done and 9 planned tasks. Workspace
+tests: 163 passed, 0 failed.
+
+### Added and changed
+
+- **Soft delete, trash, and audit timestamps:** resources now accept
+  `soft_delete: true` in `schema.json` (default `false`, omitted when false)
+  and `railui generate resource ... --soft-delete`. `deleted_at` and
+  `restored_at` are reserved system field names for every resource and are
+  read-only on writes. Generated migrations add nullable `deleted_at TEXT`
+  and `restored_at TEXT` columns; every unique index on a soft-delete resource
+  is partial with `WHERE "deleted_at" IS NULL`; generated Rust models include
+  `Option<String>` fields. `--alter --soft-delete` adds the columns and drops
+  and recreates existing unique indexes as partial; omitting `--soft-delete` on
+  alter preserves an existing setting, and the generator does not disable it.
+  Repository active `list`, `count`, `get`, search, and FTS paths filter out
+  trashed rows; new `list_trashed`, `get_any`, `restore`, and `purge` methods
+  handle trash. `delete` soft-deletes active rows in one transaction (with the
+  existing reference guard), `update` on a trashed row returns
+  `RecordInTrash`, `restore` clears `deleted_at`, records `restored_at`, and
+  checks active unique conflicts, and references to trashed targets fail with
+  `MissingReference`. Non-soft resources reject `list_trashed`/`restore` with
+  `SoftDeleteNotEnabled`. Runtime list screens for soft-delete resources show
+  a `Trash` / `Back to records` toggle, a `— Trash` title, and `Trash is empty`;
+  trashed edit screens show a banner, a `Restore` button, block Save, and send
+  Delete through a second-click permanent purge after Delete on an active row
+  shows `Moved to trash`. Limits: no audit log beyond the four timestamps, no
+  retention or empty-trash bulk action, no cascades, no live visual check, and
+  no large-table benchmark. Added 17 tests (5 data, 2 codegen, 1 CLI, 8
+  runtime, 1 core). Docs: new `docs/soft-delete.md`; updated `README.md`,
+  `docs/schema-format.md`, `docs/cli.md`, `docs/quickstart.md`,
+  `docs/architecture.md`, `docs/limitations.md`, `docs/relations.md`,
+  `docs/ROADMAP.md`, `docs/tasklist.md`, `docs/hot-reload.md`,
+  `examples/roadmap/README.md`, and the tasklist seed.
+
+### Still planned
+
+The tasklist keeps 9 candidates planned: Watcher hardening (other
+compositors), Reload latency checks (slower machines), IME/clipboard/focus/
+date-picker checks, Rust action hot swap, idle memory below 100 MB, Studio
+screen/schema editing, multi-select and guides, more node kinds, and multiple
+windows/tabs. Soft delete has automated tests but was not visually checked in a
+live desktop window and its query/restore cost on large tables was not
+benchmarked. Other unverified limits listed in the 2026-12-17 entry remain.
+
+## Unreleased — relations and joins (2026-12-18)
+
+Completed 17 of the 27 post-1.0 roadmap candidates and made partial progress
+on 2 more; the tasklist seed now has 26 done and 10 planned tasks. Workspace
+tests: 146 passed, 0 failed.
+
+### Added and changed
+
+- **Relations, foreign keys, and joined display fields:** integer fields now
+  accept `references` (target resource name) and optional `display_field` in
+  `schema.json`, plus `:references=<Resource>` and `:display=<field>` in
+  `railui generate resource`. The default display is the target's first
+  `text`/`long_text` field; explicit display fields must be text-like; targets
+  must exist, and self-references are allowed. Validation reports
+  `RAILUI_FIELD_REFERENCES`. Generated create migrations emit SQLite
+  `REFERENCES <target_table>("id")` constraints and `railui_ix_<table>_<field>`
+  indexes. `--alter` adds relation fields only when they are optional without
+  a default (`RAILUI_ALTER_RELATION_ADD`), refuses changing `references` on an
+  existing field (`RAILUI_ALTER_UNSUPPORTED_FIELD`), preserves existing
+  relation metadata when modifiers are omitted (including a display-only spec
+  with `:display=` and no `:references=`), and treats a `display_field` change
+  as schema-only. Insert/update validate target ids inside the transaction and
+  return a validation field error with code `MissingReference`; delete checks
+  references and deletes in one transaction and refuses referenced rows with
+  `ReferenceInUse` (self-references exclude the row being deleted). Reads
+  include a derived `railui_display_<field>` value from a correlated subquery
+  in list, search, paging, sort, get, insert, and update results. Runtime list
+  cells show the joined display with `#<id>` and `—` fallbacks; forms still
+  edit the numeric id as text. Relations are single-valued many-to-one only,
+  with no cascades, picker, relation filter, or relation search indexing. Added
+  17 tests (5 data, 4 codegen, 4 CLI, 3 runtime, 1 core). Docs: new
+  `docs/relations.md`;
+  updated `README.md`, `docs/schema-format.md`, `docs/cli.md`,
+  `docs/quickstart.md`, `docs/architecture.md`, `docs/limitations.md`,
+  `docs/ROADMAP.md`, `docs/tasklist.md`, `examples/roadmap/README.md`, and
+  the tasklist seed.
+
+### Still planned
+
+The tasklist keeps 10 candidates planned: Watcher hardening (other
+compositors), Reload latency checks (slower machines), IME/clipboard/focus/
+date-picker checks, Rust action hot swap, idle memory below 100 MB, soft
+delete and audit, Studio screen/schema editing, multi-select and guides, more
+node kinds, and multiple windows/tabs. Relations have automated tests but
+were not visually checked in a live desktop window and their join/delete cost
+on large tables was not benchmarked. Other unverified limits listed in the
+2026-12-17 entry remain.
+
 ## Unreleased — post-1.0 tasklist wave (2026-12-17)
 
 Completed 16 of the 27 post-1.0 roadmap candidates and made partial progress

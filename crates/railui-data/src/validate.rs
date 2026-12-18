@@ -4,7 +4,7 @@ use rusqlite::types::Value as SqlValue;
 use serde_json::Value;
 
 use crate::error::{DataError, FieldError, FieldErrorCode};
-use crate::sql::{validate_field_ident, validate_ident};
+use crate::sql::{SYSTEM_FIELDS, validate_field_ident, validate_ident};
 use crate::types::Record;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,7 +20,7 @@ pub fn validate_and_convert(
 ) -> Result<Vec<(String, SqlValue)>, DataError> {
     validate_ident(&resource.table)?;
     for key in values.keys() {
-        if key == "id" || key == "created_at" || key == "updated_at" {
+        if SYSTEM_FIELDS.contains(&key.as_str()) {
             return Err(DataError::ReadOnlyField(key.clone()));
         }
         if resource.field(key).is_none() {

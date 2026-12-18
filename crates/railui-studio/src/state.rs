@@ -8,9 +8,14 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use railui_codegen::{
+    CodegenError, alter_resource, generate_resource, rename_resource_table as codegen_rename_table,
+    render_default_screens,
+};
 use railui_core::{
-    COLS, MAX_ROWS, Node, NodeBody, NodeKind, Rect, Schema, ScreenDoc, ScreenKind, ValidationError,
-    clamp_rect_to, load_schema, min_size, pretty_json, validate_screen, write_atomic,
+    COLS, DEFAULT_SEARCH_WEIGHT, Field, FieldType, MAX_ROWS, Node, NodeBody, NodeKind, Rect,
+    Resource, Schema, ScreenDoc, ScreenKind, ValidationError, clamp_rect_to, load_schema, min_size,
+    pretty_json, resource_name_to_table, validate_screen, write_atomic,
 };
 
 pub const STUDIO_HISTORY_LIMIT: usize = 64;
@@ -18,6 +23,95 @@ pub const STUDIO_COLS: i32 = COLS;
 pub const STUDIO_MAX_ROWS: i32 = MAX_ROWS;
 pub const STUDIO_ROW_HEIGHT_PX: f32 = 32.0;
 pub const STUDIO_HANDLE_HIT_PX: f32 = 10.0;
+
+/// Editable field values used by Studio's resource and field dialogs. Default
+/// parsing and flag rules stay GPUI-free so they can be tested directly.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldDraft {
+    pub name: String,
+    pub ty: FieldType,
+    pub required: bool,
+    pub unique: bool,
+    pub searchable: bool,
+    pub in_list: bool,
+    pub default_text: String,
+}
+
+impl FieldDraft {
+    pub fn new(name: impl Into<String>, ty: FieldType) -> Self {
+        Self {
+            name: name.into(),
+            ty,
+            required: false,
+            unique: false,
+            searchable: false,
+            in_list: ty.default_in_list(),
+            default_text: String::new(),
+        }
+    }
+
+    pub fn cycle_type(&mut self) -> FieldType {
+        let index = FieldType::ALL
+            .iter()
+            .position(|candidate| *candidate == self.ty)
+            .unwrap_or(0);
+        let next = FieldType::ALL[(index + 1) % FieldType::ALL.len()];
+        self.ty = next;
+        if !next.is_text_like() {
+            self.searchable = false;
+        }
+        self.in_list = next.default_in_list();
+        next
+    }
+
+    pub fn parse_default(&self) -> Result<Option<serde_json::Value>, String> {
+        parse_default_value(self.ty, &self.default_text)
+    }
+
+    pub fn to_field(&self) -> Result<Field, String> {
+        let default = self.parse_default()?;
+        Ok(Field {
+            name: self.name.trim().to_string(),
+            ty: self.ty,
+            required: self.required,
+            unique: self.unique,
+            searchable: self.searchable && self.ty.is_text_like(),
+            in_list: self.in_list,
+            search_weight: DEFAULT_SEARCH_WEIGHT,
+            references: None,
+            display_field: None,
+            label: None,
+            default,
+        })
+    }
+}
+
+pub fn parse_default_value(ty: FieldType, raw: &str) -> Result<Option<serde_json::Value>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match ty {
+        FieldType::Text | FieldType::LongText | FieldType::DateTime => {
+            Ok(Some(serde_json::Value::String(raw.to_string())))
+        }
+        FieldType::Integer => trimmed
+            .parse::<i64>()
+            .map(|value| Some(serde_json::Value::from(value)))
+            .map_err(|_| format!("Default `{raw}` must be a whole number.")),
+        FieldType::Float => trimmed
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .map(|value| Some(serde_json::json!(value)))
+            .ok_or_else(|| format!("Default `{raw}` must be a finite number.")),
+        FieldType::Boolean => match trimmed.to_ascii_lowercase().as_str() {
+            "true" => Ok(Some(serde_json::Value::Bool(true))),
+            "false" => Ok(Some(serde_json::Value::Bool(false))),
+            _ => Err(format!("Default `{raw}` must be true or false.")),
+        },
+    }
+}
 
 /// Keyboard shortcuts supported by the Studio window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,6 +284,28 @@ pub enum StudioError {
     NodeNotFound { id: String },
     #[error("node `{id}` has the wrong kind for this edit")]
     WrongNodeKind { id: String },
+    #[error("screen `{id}` already exists")]
+    ScreenExists { id: String },
+    #[error("resource `{name}` was not found")]
+    ResourceNotFound { name: String },
+    #[error("schema.json changed on disk; restart Studio to reload it")]
+    SchemaChanged,
+    #[error("the last screen cannot be deleted")]
+    LastScreen,
+}
+
+impl From<CodegenError> for StudioError {
+    fn from(err: CodegenError) -> Self {
+        match err {
+            CodegenError::Io { path, message } => StudioError::Io { path, message },
+            CodegenError::Validation(errors) => StudioError::Validation(errors),
+            CodegenError::Conflict(message) => StudioError::Core(message),
+            CodegenError::TargetNotEmpty(path) => StudioError::Core(format!(
+                "target `{}` already exists and is not empty",
+                path.display()
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -686,6 +802,49 @@ impl StudioState {
         self.coalesce_key = None;
     }
 
+    fn install_loaded_screen(
+        &mut self,
+        screen: ScreenDoc,
+        raw: String,
+        path: PathBuf,
+    ) -> Result<(), StudioError> {
+        let saved_json = pretty_json(&screen).map_err(|err| StudioError::Json {
+            path: path.clone(),
+            message: err.to_string(),
+        })?;
+        self.screen = screen;
+        self.screen_path = path;
+        self.saved_json = saved_json;
+        self.disk_json = raw;
+        self.disk_conflict = false;
+        self.selection = None;
+        self.drag = None;
+        self.preview = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.coalesce_key = None;
+        self.refresh_diagnostics();
+        self.apply_recovery_if_present();
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|item| item.id == self.screen.id)
+        {
+            existing.title = self.screen.title.clone();
+            existing.kind = self.screen.kind;
+            existing.resource = self.screen.resource.clone();
+        }
+        let _ = write_last_screen(&self.project_dir, &self.screen.id);
+        Ok(())
+    }
+
+    fn activate_entry(&mut self, entry: &ScreenEntry) -> Result<(), StudioError> {
+        self.remove_recovery_file();
+        self.recovery_notice = None;
+        let (screen, raw) = load_validated_screen(&entry.path, &self.schema)?;
+        self.install_loaded_screen(screen, raw, entry.path.clone())
+    }
+
     pub fn switch_screen(&mut self, screen_id: &str) -> Result<(), StudioError> {
         if screen_id == self.screen.id {
             return Ok(());
@@ -701,32 +860,253 @@ impl StudioState {
             .ok_or_else(|| StudioError::ScreenNotFound {
                 id: screen_id.to_string(),
             })?;
-        self.remove_recovery_file();
-        self.recovery_notice = None;
-        let (screen, raw) = load_validated_screen(&entry.path, &self.schema)?;
-        let saved_json = pretty_json(&screen).map_err(|err| StudioError::Json {
-            path: entry.path.clone(),
+        self.activate_entry(&entry)
+    }
+
+    /// Missing default screens for all resources, in schema and list/new/edit
+    /// order. Used by the Studio's new-screen dialog.
+    pub fn missing_screens(&self) -> Vec<(String, ScreenKind)> {
+        let mut missing = Vec::new();
+        for resource in &self.schema.resources {
+            for kind in [ScreenKind::List, ScreenKind::New, ScreenKind::Edit] {
+                let id = ScreenDoc::screen_id(&resource.table, kind);
+                if !self.entries.iter().any(|entry| entry.id == id) {
+                    missing.push((resource.name.clone(), kind));
+                }
+            }
+        }
+        missing
+    }
+
+    /// Create the missing default screen for a resource and switch to it.
+    /// Refuses while the current screen is dirty, and never overwrites an
+    /// existing file.
+    pub fn create_screen(
+        &mut self,
+        resource_name: &str,
+        kind: ScreenKind,
+    ) -> Result<String, StudioError> {
+        if self.is_dirty() {
+            return Err(StudioError::UnsavedChanges);
+        }
+        let resource = self
+            .schema
+            .resource(resource_name)
+            .cloned()
+            .ok_or_else(|| StudioError::ResourceNotFound {
+                name: resource_name.to_string(),
+            })?;
+        let id = ScreenDoc::screen_id(&resource.table, kind);
+        let path = self.project_dir.join("screens").join(format!("{id}.json"));
+        if self.entries.iter().any(|entry| entry.id == id) || path.exists() {
+            return Err(StudioError::ScreenExists { id });
+        }
+        let screen = render_default_screens(&resource)
+            .into_iter()
+            .find(|screen| screen.kind == kind)
+            .ok_or_else(|| StudioError::Core(format!("could not render default screen `{id}`")))?;
+        validate_screen(&self.schema, &screen).map_err(StudioError::Validation)?;
+        let json = pretty_json(&screen).map_err(|err| StudioError::Json {
+            path: path.clone(),
             message: err.to_string(),
         })?;
-        if let Some(existing) = self.entries.iter_mut().find(|item| item.id == screen_id) {
-            existing.title = screen.title.clone();
-            existing.kind = screen.kind;
-            existing.resource = screen.resource.clone();
+        write_atomic(&path, json.as_bytes()).map_err(|err| io_err(&path, err))?;
+        let _ = fs::remove_file(recovery_path_for(&self.project_dir, &id));
+        let entry = ScreenEntry {
+            id: id.clone(),
+            title: screen.title.clone(),
+            kind: screen.kind,
+            resource: screen.resource.clone(),
+            path,
+        };
+        self.entries.push(entry.clone());
+        self.entries.sort_by(|a, b| a.id.cmp(&b.id));
+        self.activate_entry(&entry)?;
+        Ok(id)
+    }
+
+    /// Delete the open screen file and switch to the next remaining screen.
+    /// Refuses dirty screens, external changes, and deleting the last screen.
+    pub fn delete_current_screen(&mut self) -> Result<String, StudioError> {
+        if self.is_dirty() {
+            return Err(StudioError::UnsavedChanges);
         }
-        self.screen = screen;
-        self.screen_path = entry.path;
-        self.saved_json = saved_json;
-        self.disk_json = raw;
-        self.disk_conflict = false;
-        self.selection = None;
-        self.drag = None;
-        self.preview = None;
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.coalesce_key = None;
+        if self.entries.len() <= 1 {
+            return Err(StudioError::LastScreen);
+        }
+        let raw =
+            fs::read_to_string(&self.screen_path).map_err(|err| io_err(&self.screen_path, err))?;
+        if raw != self.disk_json {
+            self.disk_conflict = true;
+            return Err(StudioError::ExternalChange);
+        }
+        let current_id = self.screen.id.clone();
+        let current_index = self
+            .entries
+            .iter()
+            .position(|entry| entry.id == current_id)
+            .ok_or_else(|| StudioError::ScreenNotFound {
+                id: current_id.clone(),
+            })?;
+        let next_entry = if current_index + 1 < self.entries.len() {
+            self.entries[current_index + 1].clone()
+        } else {
+            self.entries[current_index - 1].clone()
+        };
+        // Load the replacement before removing the current file so a bad
+        // sibling cannot leave Studio pointing at a deleted screen.
+        let (next_screen, next_raw) = load_validated_screen(&next_entry.path, &self.schema)?;
+        fs::remove_file(&self.screen_path).map_err(|err| io_err(&self.screen_path, err))?;
+        // Recovery cleanup is best effort after the primary file is gone; a
+        // stale snapshot must not make a completed delete look like a failure.
+        let _ = fs::remove_file(recovery_path_for(&self.project_dir, &current_id));
+        self.entries.retain(|entry| entry.id != current_id);
+        self.install_loaded_screen(next_screen, next_raw, next_entry.path.clone())?;
+        Ok(current_id)
+    }
+
+    fn ensure_clean_schema_for_edit(&self) -> Result<(), StudioError> {
+        if self.is_dirty() {
+            return Err(StudioError::UnsavedChanges);
+        }
+        let schema = load_schema(&self.project_dir)
+            .map_err(|errors| StudioError::Core(format_errors(&errors)))?;
+        if schema != self.schema {
+            return Err(StudioError::SchemaChanged);
+        }
+        Ok(())
+    }
+
+    fn reload_schema_state(&mut self) -> Result<(), StudioError> {
+        self.schema = load_schema(&self.project_dir)
+            .map_err(|errors| StudioError::Core(format_errors(&errors)))?;
         self.refresh_diagnostics();
-        self.apply_recovery_if_present();
-        let _ = write_last_screen(&self.project_dir, screen_id);
+        Ok(())
+    }
+
+    fn reload_schema_and_entries(&mut self) -> Result<(), StudioError> {
+        let schema = load_schema(&self.project_dir)
+            .map_err(|errors| StudioError::Core(format_errors(&errors)))?;
+        let entries = scan_entries(&self.project_dir, &schema)?;
+        self.schema = schema;
+        self.entries = entries;
+        self.refresh_diagnostics();
+        Ok(())
+    }
+
+    /// Add a resource through the codegen pipeline: schema, create migration,
+    /// default screens, and generated models. Studio then opens the new list
+    /// screen. The database migration is left for `railui migrate`.
+    pub fn create_resource(
+        &mut self,
+        name: &str,
+        table: Option<&str>,
+        field: Field,
+    ) -> Result<String, StudioError> {
+        self.ensure_clean_schema_for_edit()?;
+        let name = name.trim();
+        let table = table
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| resource_name_to_table(name));
+        let resource = Resource {
+            name: name.to_string(),
+            table: table.clone(),
+            fields: vec![field],
+            soft_delete: false,
+        };
+        if let Err(err) = generate_resource(&self.project_dir, resource) {
+            // Codegen writes several files. If a late write fails, re-read
+            // disk so Studio does not keep a stale schema or screen list.
+            let _ = self.reload_schema_and_entries();
+            return Err(err.into());
+        }
+        self.reload_schema_and_entries()?;
+        let list_id = ScreenDoc::screen_id(&table, ScreenKind::List);
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.id == list_id)
+            .cloned()
+            .ok_or_else(|| StudioError::ScreenNotFound {
+                id: list_id.clone(),
+            })?;
+        self.activate_entry(&entry)?;
+        Ok(list_id)
+    }
+
+    /// Add a field to an existing resource through `alter_resource`: schema,
+    /// additive migration, and generated models. Existing screens are kept.
+    pub fn add_field(&mut self, resource_name: &str, field: Field) -> Result<(), StudioError> {
+        self.ensure_clean_schema_for_edit()?;
+        let mut resource = self
+            .schema
+            .resource(resource_name)
+            .cloned()
+            .ok_or_else(|| StudioError::ResourceNotFound {
+                name: resource_name.to_string(),
+            })?;
+        resource.fields.push(field);
+        if let Err(err) = alter_resource(&self.project_dir, resource) {
+            let _ = self.reload_schema_state();
+            return Err(err.into());
+        }
+        self.reload_schema_state()?;
+        Ok(())
+    }
+
+    /// Rename a resource's table through codegen. This is the real screen
+    /// file/id rename path: screen ids and files for the resource move from
+    /// `<old_table>.<kind>` to `<new_table>.<kind>`, and the migration renames
+    /// the SQLite table while rebuilding generated indexes and FTS objects.
+    pub fn rename_resource_table(
+        &mut self,
+        resource_name: &str,
+        new_table: &str,
+    ) -> Result<(), StudioError> {
+        self.ensure_clean_schema_for_edit()?;
+        let resource = self
+            .schema
+            .resource(resource_name)
+            .cloned()
+            .ok_or_else(|| StudioError::ResourceNotFound {
+                name: resource_name.to_string(),
+            })?;
+        let old_table = resource.table.clone();
+        let new_table = new_table.trim().to_string();
+        if new_table == old_table {
+            return Ok(());
+        }
+        let current_kind = self.screen.kind;
+        let current_was_renamed = self.screen.resource == resource_name;
+        if let Err(err) = codegen_rename_table(&self.project_dir, resource_name, &new_table) {
+            let _ = self.reload_schema_and_entries();
+            return Err(err.into());
+        }
+        for kind in [ScreenKind::List, ScreenKind::New, ScreenKind::Edit] {
+            let old_id = ScreenDoc::screen_id(&old_table, kind);
+            let _ = fs::remove_file(recovery_path_for(&self.project_dir, &old_id));
+        }
+        self.reload_schema_and_entries()?;
+        if current_was_renamed {
+            let table = self
+                .schema
+                .resource(resource_name)
+                .ok_or_else(|| StudioError::ResourceNotFound {
+                    name: resource_name.to_string(),
+                })?
+                .table
+                .clone();
+            let new_id = ScreenDoc::screen_id(&table, current_kind);
+            let entry = self
+                .entries
+                .iter()
+                .find(|entry| entry.id == new_id)
+                .cloned()
+                .ok_or_else(|| StudioError::ScreenNotFound { id: new_id.clone() })?;
+            self.activate_entry(&entry)?;
+        }
         Ok(())
     }
 

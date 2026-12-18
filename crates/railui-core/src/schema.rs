@@ -5,7 +5,13 @@ use serde_json::Value;
 
 use crate::error::ValidationError;
 
-pub const SYSTEM_FIELDS: [&str; 3] = ["id", "created_at", "updated_at"];
+pub const SYSTEM_FIELDS: [&str; 5] = [
+    "id",
+    "created_at",
+    "updated_at",
+    "deleted_at",
+    "restored_at",
+];
 pub const DEFAULT_SEARCH_WEIGHT: f64 = 1.0;
 
 fn default_search_weight() -> f64 {
@@ -14,6 +20,10 @@ fn default_search_weight() -> f64 {
 
 fn is_default_search_weight(weight: &f64) -> bool {
     *weight == DEFAULT_SEARCH_WEIGHT
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 const RUST_KEYWORDS: &[&str] = &[
@@ -92,6 +102,8 @@ pub struct Field {
     pub searchable: bool,
     pub in_list: bool,
     pub search_weight: f64,
+    pub references: Option<String>,
+    pub display_field: Option<String>,
     pub label: Option<String>,
     pub default: Option<Value>,
 }
@@ -123,6 +135,10 @@ struct FieldDef {
     #[serde(default = "default_search_weight")]
     search_weight: f64,
     #[serde(default)]
+    references: Option<String>,
+    #[serde(default)]
+    display_field: Option<String>,
+    #[serde(default)]
     label: Option<String>,
     #[serde(default)]
     default: Option<Value>,
@@ -139,6 +155,8 @@ impl<'de> Deserialize<'de> for Field {
             searchable: def.searchable,
             in_list: def.in_list.unwrap_or_else(|| def.ty.default_in_list()),
             search_weight: def.search_weight,
+            references: def.references,
+            display_field: def.display_field,
             label: def.label,
             default: def.default.filter(|v| !v.is_null()),
         })
@@ -159,6 +177,10 @@ impl Serialize for Field {
             #[serde(skip_serializing_if = "is_default_search_weight")]
             search_weight: f64,
             #[serde(skip_serializing_if = "Option::is_none")]
+            references: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            display_field: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             label: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             default: Option<&'a Value>,
@@ -171,6 +193,8 @@ impl Serialize for Field {
             searchable: self.searchable,
             in_list: self.in_list,
             search_weight: self.search_weight,
+            references: self.references.as_deref(),
+            display_field: self.display_field.as_deref(),
             label: self.label.as_deref(),
             default: self.default.as_ref(),
         }
@@ -184,6 +208,8 @@ pub struct Resource {
     pub name: String,
     pub table: String,
     pub fields: Vec<Field>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub soft_delete: bool,
 }
 
 impl Resource {
@@ -249,6 +275,24 @@ impl Schema {
     pub fn resource_by_table(&self, table: &str) -> Option<&Resource> {
         self.resources.iter().find(|r| r.table == table)
     }
+
+    /// Resolve a relation field's target resource and joined display field.
+    /// Explicit `display_field` values win; otherwise the target's first
+    /// text or long_text field is used. Returns `None` when the reference or
+    /// display field is absent or not text-like.
+    pub fn relation_target<'a>(&'a self, field: &Field) -> Option<(&'a Resource, &'a Field)> {
+        let target = self.resource(field.references.as_deref()?)?;
+        let display = match &field.display_field {
+            Some(name) => target.field(name)?,
+            None => target.fields.iter().find(|f| f.ty.is_text_like())?,
+        };
+        display.ty.is_text_like().then_some((target, display))
+    }
+}
+
+/// Record key that holds the joined display value for a relation field.
+pub fn relation_display_key(field_name: &str) -> String {
+    format!("railui_display_{field_name}")
 }
 
 pub fn is_snake_case(value: &str) -> bool {
@@ -358,6 +402,40 @@ pub fn validate_field(field: &Field, path: &str, errors: &mut Vec<ValidationErro
             "search_weight is only valid on searchable fields",
         ));
     }
+    if let Some(references) = &field.references {
+        if field.ty != FieldType::Integer {
+            errors.push(ValidationError::new(
+                "RAILUI_FIELD_REFERENCES",
+                format!("{path}.references"),
+                format!(
+                    "`references` is only valid on integer fields, not {}",
+                    field.ty
+                ),
+            ));
+        }
+        if !is_pascal_case(references) || references == "Self" {
+            errors.push(ValidationError::new(
+                "RAILUI_FIELD_REFERENCES",
+                format!("{path}.references"),
+                format!("`references` must be a resource name like Author, not `{references}`"),
+            ));
+        }
+    } else if field.display_field.is_some() {
+        errors.push(ValidationError::new(
+            "RAILUI_FIELD_REFERENCES",
+            format!("{path}.display_field"),
+            "`display_field` is only valid on a field with `references`",
+        ));
+    }
+    if let Some(display_field) = &field.display_field {
+        if !is_snake_case(display_field) {
+            errors.push(ValidationError::new(
+                "RAILUI_FIELD_REFERENCES",
+                format!("{path}.display_field"),
+                format!("`display_field` must be snake_case, not `{display_field}`"),
+            ));
+        }
+    }
     if let Some(label) = &field.label {
         if label.trim().is_empty() {
             errors.push(ValidationError::new(
@@ -420,7 +498,10 @@ pub fn validate_resource(resource: &Resource, path: &str, errors: &mut Vec<Valid
     }
 }
 
-pub fn validate_schema(schema: &Schema) -> Result<(), Vec<ValidationError>> {
+/// Validate schema structure, resource names, and field rules without checking
+/// cross-resource relation targets. Codegen uses this while parsing CLI field
+/// specs before the full project schema is available.
+pub fn validate_schema_local(schema: &Schema) -> Result<(), Vec<ValidationError>> {
     let mut errors = Vec::new();
     if schema.version != 1 {
         errors.push(ValidationError::new(
@@ -447,6 +528,72 @@ pub fn validate_schema(schema: &Schema) -> Result<(), Vec<ValidationError>> {
                 format!("{path}.table"),
                 format!("duplicate table `{}`", resource.table),
             ));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+pub fn validate_schema(schema: &Schema) -> Result<(), Vec<ValidationError>> {
+    let mut errors = match validate_schema_local(schema) {
+        Ok(()) => Vec::new(),
+        Err(errors) => errors,
+    };
+    for (r_index, resource) in schema.resources.iter().enumerate() {
+        for (f_index, field) in resource.fields.iter().enumerate() {
+            let Some(target_name) = &field.references else {
+                continue;
+            };
+            let path = format!("resources[{r_index}].fields[{f_index}]");
+            let Some(target) = schema.resource(target_name) else {
+                errors.push(ValidationError::new(
+                    "RAILUI_FIELD_REFERENCES",
+                    format!("{path}.references"),
+                    format!(
+                        "field `{}` references unknown resource `{target_name}`",
+                        field.name
+                    ),
+                ));
+                continue;
+            };
+            match &field.display_field {
+                Some(display_name) => match target.field(display_name) {
+                    None => errors.push(ValidationError::new(
+                        "RAILUI_FIELD_REFERENCES",
+                        format!("{path}.display_field"),
+                        format!(
+                            "display_field `{display_name}` does not exist on resource `{}`",
+                            target.name
+                        ),
+                    )),
+                    Some(display) if !display.ty.is_text_like() => errors.push(
+                        ValidationError::new(
+                            "RAILUI_FIELD_REFERENCES",
+                            format!("{path}.display_field"),
+                            format!(
+                                "display_field `{display_name}` on resource `{}` must be text or long_text, not {}",
+                                target.name, display.ty
+                            ),
+                        ),
+                    ),
+                    _ => {}
+                },
+                None => {
+                    if !target.fields.iter().any(|f| f.ty.is_text_like()) {
+                        errors.push(ValidationError::new(
+                            "RAILUI_FIELD_REFERENCES",
+                            format!("{path}.references"),
+                            format!(
+                                "resource `{}` has no text or long_text field for joined display; add one to the target resource",
+                                target.name
+                            ),
+                        ));
+                    }
+                }
+            }
         }
     }
     if errors.is_empty() {

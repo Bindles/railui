@@ -28,6 +28,37 @@ fn schema_defaults_follow_field_type() {
 }
 
 #[test]
+fn soft_delete_serialization_defaults_and_reserved_fields() {
+    let schema = Schema::from_json_str(SCHEMA).unwrap();
+    assert!(!schema.resource("Post").unwrap().soft_delete);
+    let dumped = schema.to_json_pretty().unwrap();
+    assert!(!dumped.contains("soft_delete"), "{dumped}");
+
+    let soft = SCHEMA.replace(
+        "\"table\": \"posts\",",
+        "\"table\": \"posts\", \"soft_delete\": true,",
+    );
+    let schema = Schema::from_json_str(&soft).unwrap();
+    assert!(schema.resource("Post").unwrap().soft_delete);
+    let dumped = schema.to_json_pretty().unwrap();
+    assert!(dumped.contains("\"soft_delete\": true"), "{dumped}");
+    assert_eq!(Schema::from_json_str(&dumped).unwrap(), schema);
+
+    for name in ["deleted_at", "restored_at"] {
+        let json = format!(
+            r#"{{"version":1,"resources":[{{"name":"Post","table":"posts","fields":[{{"name":"{name}","type":"text"}}]}}]}}"#
+        );
+        let err = Schema::from_json_str(&json).unwrap_err();
+        assert!(
+            err.iter().any(|e| e.code == "RAILUI_FIELD_RESERVED"),
+            "{name}: {err:?}"
+        );
+    }
+    assert!(railui_core::schema::SYSTEM_FIELDS.contains(&"deleted_at"));
+    assert!(railui_core::schema::SYSTEM_FIELDS.contains(&"restored_at"));
+}
+
+#[test]
 fn schema_roundtrip_is_deterministic() {
     let schema = Schema::from_json_str(SCHEMA).unwrap();
     let a = schema.to_json_pretty().unwrap();
@@ -102,6 +133,102 @@ fn search_weights_default_roundtrip_and_validate() {
             "{err:?}"
         );
     }
+}
+
+#[test]
+fn relations_validate_resolve_and_roundtrip() {
+    let schema = Schema::from_json_str(
+        r#"{
+          "version": 1,
+          "resources": [
+            {
+              "name": "Author",
+              "table": "authors",
+              "fields": [
+                { "name": "name", "type": "text", "required": true },
+                { "name": "email", "type": "text" },
+                { "name": "age", "type": "integer" }
+              ]
+            },
+            {
+              "name": "Post",
+              "table": "posts",
+              "fields": [
+                { "name": "title", "type": "text", "required": true },
+                { "name": "author", "type": "integer", "references": "Author" },
+                { "name": "editor", "type": "integer", "references": "Author", "display_field": "email" }
+              ]
+            }
+          ]
+        }"#,
+    )
+    .unwrap();
+    let post = schema.resource("Post").unwrap();
+    let author = post.field("author").unwrap();
+    let editor = post.field("editor").unwrap();
+    let author_target = schema.relation_target(author).expect("default target");
+    assert_eq!(author_target.0.name, "Author");
+    assert_eq!(author_target.1.name, "name");
+    let editor_target = schema.relation_target(editor).expect("explicit target");
+    assert_eq!(editor_target.1.name, "email");
+    assert_eq!(relation_display_key("author"), "railui_display_author");
+
+    let dumped = schema.to_json_pretty().unwrap();
+    assert!(dumped.contains("\"references\": \"Author\""));
+    assert!(dumped.contains("\"display_field\": \"email\""));
+    assert_eq!(Schema::from_json_str(&dumped).unwrap(), schema);
+
+    let invalid = [
+        r#"{"version":1,"resources":[{"name":"Post","table":"posts","fields":[{"name":"author","type":"text","references":"Author"}]}]}"#,
+        r#"{"version":1,"resources":[{"name":"Post","table":"posts","fields":[{"name":"author","type":"integer","display_field":"name"}]}]}"#,
+        r#"{"version":1,"resources":[{"name":"Post","table":"posts","fields":[{"name":"author","type":"integer","references":"Missing"}]}]}"#,
+        r#"{"version":1,"resources":[{"name":"Author","table":"authors","fields":[{"name":"name","type":"text"}]},{"name":"Post","table":"posts","fields":[{"name":"author","type":"integer","references":"Author","display_field":"nope"}]}]}"#,
+        r#"{"version":1,"resources":[{"name":"Author","table":"authors","fields":[{"name":"age","type":"integer"}]},{"name":"Post","table":"posts","fields":[{"name":"author","type":"integer","references":"Author"}]}]}"#,
+        r#"{"version":1,"resources":[{"name":"Author","table":"authors","fields":[{"name":"name","type":"text"},{"name":"age","type":"integer"}]},{"name":"Post","table":"posts","fields":[{"name":"author","type":"integer","references":"Author","display_field":"age"}]}]}"#,
+    ];
+    for bad in invalid {
+        let err = Schema::from_json_str(bad).unwrap_err();
+        assert!(
+            err.iter().any(|e| e.code == "RAILUI_FIELD_REFERENCES"),
+            "{bad}: {err:?}"
+        );
+    }
+
+    let local_only = Schema::from_json_str(
+        r#"{"version":1,"resources":[{"name":"Post","table":"posts","fields":[{"name":"author","type":"integer","references":"Future"}]}]}"#,
+    );
+    assert!(
+        local_only.is_err(),
+        "full validation rejects unknown target"
+    );
+    assert!(
+        validate_schema_local(&Schema {
+            version: 1,
+            resources: vec![Resource {
+                name: "Post".into(),
+                table: "posts".into(),
+                fields: parse_relation_fields(),
+                soft_delete: false,
+            }],
+        })
+        .is_ok()
+    );
+}
+
+fn parse_relation_fields() -> Vec<Field> {
+    vec![Field {
+        name: "author".into(),
+        ty: FieldType::Integer,
+        required: false,
+        unique: false,
+        searchable: false,
+        in_list: true,
+        search_weight: 1.0,
+        references: Some("Future".into()),
+        display_field: None,
+        label: None,
+        default: None,
+    }]
 }
 
 #[test]

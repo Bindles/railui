@@ -40,25 +40,45 @@ data.
   role, permission, token, sync, or multi-user conflict handling. Data lives
   in `<project>/railui.db` on one machine and is protected only by OS file
   permissions.
-- **No relations.** There are no foreign keys, joins, embedded records, or
-  relation fields. Every resource is a standalone table in 1.0.
+- **Relations are single-valued many-to-one only.** An `integer` field can
+  reference another resource's `id`; the target must exist and must have a
+  `text`/`long_text` display field (first text-like field by default, or an
+  explicit `display_field`). Generated migrations add SQLite `REFERENCES`
+  constraints and indexes; inserts/updates reject missing targets
+  (`MissingReference`), and deleting a referenced row is refused
+  (`ReferenceInUse`). There are no many-to-many relations, embedded records,
+  cascades or `SET NULL`, relation pickers/dropdowns, relation filters, or
+  joined-display search indexing. Changing `references` on an existing field
+  needs a hand-written table rebuild; new relation fields added with `--alter`
+  must be optional without a default. See [relations.md](relations.md).
 - **No auth or public deployment mode.**
 - **One screen per resource kind.** A resource has one `list`, one `new`, and
   one `edit` screen. Extra custom screens are not supported in 1.0.
 - **Field edits are generated only for additive changes.**
   `railui generate resource ... --alter` updates an existing resource: it adds
-  fields, adds or drops unique indexes, rebuilds or drops FTS5 search, and
-  updates `in_list` in `schema.json`. Existing labels and screens are
-  preserved, and existing screens are not edited. New required fields need a
-  default; new unique fields cannot have a non-null default; making an existing
-  field unique requires distinct stored values or the migration fails. Removing
-  a field or changing its `type`, `required`, or `default` is refused, as is
-  changing the table; those changes need a hand-written table-rebuild migration
-  and screen edits.
+  fields, adds or drops unique indexes, enables soft delete with
+  `--soft-delete` (adding the trash columns and rebuilding unique indexes as
+  partial), rebuilds or drops FTS5 search, and updates `in_list` in
+  `schema.json`. Existing labels and screens are preserved, and existing
+  screens are not edited. New required fields need a default; new unique fields
+  cannot have a non-null default; making an existing field unique requires
+  distinct stored values or the migration fails. Removing a field or changing
+  its `type`, `required`, `default`, or `references` is refused, as is changing
+  the table; those changes need a hand-written table-rebuild migration and
+  screen edits. The generator enables soft delete but does not disable it.
 - **No down migrations.** Applied migrations are immutable; make a new
   migration to correct a mistake.
-- **No soft delete, trash, or undo after delete.** Delete removes the row.
-  The form requires two clicks on Delete to reduce accidents.
+- **Soft delete is opt-in and has no audit log or retention.** Resources with
+  `soft_delete: true` keep deleted rows in the table with `deleted_at` and
+  `restored_at` timestamps; Delete moves active rows to trash, Restore brings
+  them back, and a second Delete on a trashed row purges permanently. There is
+  no audit log of who changed what, no old-value history, no retention policy
+  or automatic purge, no empty-trash bulk action, no cascade to referencing
+  rows, and no benchmark for trash queries or large trash histories. Unique
+  indexes must be partial (`WHERE "deleted_at" IS NULL`), as generated
+  migrations create them; a hand-written migration must do the same. Resources
+  without soft delete still hard-delete immediately (the form requires two
+  clicks on Delete to reduce accidents). See [soft-delete.md](soft-delete.md).
 - **Search limits.** Normal text search uses FTS5 `unicode61` with quoted
   prefix terms, and quoted input is a phrase. Searchable fields accept a
   positive `search_weight` (default `1.0`); with search active and no explicit
@@ -157,13 +177,28 @@ data.
   guides, or arrow-key nudging. Snap is grid-only.
 - No palette drag-to-canvas. Click a palette entry to add a node; drag
   existing nodes on the canvas.
-- No rotation, no z-order commands (file order is z-order), no screen file
-  creation, renaming, or deletion, and no schema or resource editing.
+- No rotation and no z-order commands (file order is z-order). Screen ids and
+  file names follow `<table>.<list|new|edit>`: Studio can create missing
+  default screens, rename a screen title, delete screens, and rename a
+  resource table (which moves its three default screen files and ids to the
+  new table name). Studio cannot add extra screen ids or rename one screen
+  file independently. Deleting the last screen is refused, and deletion
+  requires a clean screen whose file did not change on disk.
+- Schema panel editing is additive except for table renames: create a
+  resource with one first field, add a field with type, default, and flags,
+  or rename a resource table through codegen. Studio does not delete
+  resources or fields, remove relation metadata, change existing field
+  type/required/default or soft delete, or edit search weights. Table rename
+  migrations rename the SQLite table and rebuild generated indexes, triggers,
+  and FTS objects; verify custom indexes or triggers outside railui's naming
+  conventions before applying one. Schema edits require a clean screen and an
+  unchanged `schema.json`; they write migrations and models but do not run
+  migrations. Run `railui migrate` and restart the app after a schema change.
 - Studio has keyboard shortcuts for Save (`Ctrl+S`), Undo (`Ctrl+Z`), Redo
   (`Ctrl+Shift+Z` or `Ctrl+Y`), Delete/Backspace, and Escape, with input-focus
-  protection. Duplicate, screen switching, adding components, canvas
-  select/move/resize, and the close-prompt buttons are still pointer-only. See
-  [studio.md](studio.md).
+  protection. Duplicate, screen management, schema editing dialogs, adding
+  components, canvas select/move/resize, and the close-prompt buttons are still
+  pointer-only. See [studio.md](studio.md).
 - Closing with unsaved edits shows a Save & Close / Discard & Close / Cancel
   prompt (`Escape` cancels); dirty screens write automatic recovery snapshots
   under `.railui/recovery/` and restore them on open. Snapshots refresh about
@@ -211,6 +246,9 @@ goals, not guarantees.
   It does not measure typing latency, GPU presentation, or scroll frame rate.
   `scripts/timing_harness.py` measures UI interaction timings with XTest input
   and `grim` capture under an isolated Sway + Xwayland session (see below).
+- Relation joins use one correlated subquery per relation field and row, and
+  delete checks scan referencing columns. Relation join and delete cost on
+  large tables is not benchmarked.
 - `scripts/cold_start_harness.py` measures fresh-process cold start from before
   process spawn through project load to the runtime's first-render log line.
   On 2026-12-17, 10 warm-cache trials on release `shop` had median 119.31 ms

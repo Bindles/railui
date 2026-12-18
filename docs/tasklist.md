@@ -2,8 +2,8 @@
 
 `examples/roadmap` is a runnable tasklist app built with railui. It shows
 railui's own roadmap in the native runtime UI: 36 tasks seeded from
-[ROADMAP.md](ROADMAP.md), made of 9 shipped 1.0 milestones, 16 completed
-post-1.0 candidates, and 11 planned candidates (2 of them partially done).
+[ROADMAP.md](ROADMAP.md), made of 9 shipped 1.0 milestones, 19 completed
+post-1.0 candidates, and 8 planned candidates (2 of them partially done).
 
 The app uses one resource (`Task`) and the standard railui list, new, and edit
 screens. It is a working example of schema fields, generated screens, custom
@@ -102,15 +102,16 @@ search index. `migrations/0002_seed_tasks.sql` seeds 36 tasks:
 | Verification | 6 | 5 | 1 |
 | Hot reload | 4 | 2 | 2 |
 | Performance | 4 | 2 | 2 |
-| Data and modeling | 5 | 3 | 2 |
-| Builder UX | 5 | 1 | 4 |
+| Data and modeling | 5 | 5 | 0 |
+| Builder UX | 5 | 2 | 3 |
 | Distribution | 3 | 3 | 0 |
-| **Total** | **36** | **25** | **11** |
+| **Total** | **36** | **28** | **8** |
 
-Completed candidates include a `Done 2026-12-17:` note in their `details`
-field describing the delivered result and remaining caveats, including the
-`Search ranking and CJK` row. `Search tail
-spikes` is done for the investigation: idle, 6-hog, and the latest 12-hog runs
+Completed candidates include a `Done 2026-12-17:` or `Done 2026-12-18:` note in
+their `details` field describing the delivered result and remaining caveats,
+including the `Relations and joins`, `Search ranking and CJK`, `Soft delete and audit`, and `Studio screen editing` rows.
+`Search tail spikes` is done for the investigation: idle, 6-hog, and the latest
+12-hog runs
 had no sample at or above 50 ms, while an earlier 12-hog run did; real desktop
 sessions remain unverified. Two partially done candidates stay `planned` and
 carry a `Partially done 2026-12-17:` note: `Watcher hardening` (other
@@ -188,10 +189,11 @@ also marks the roadmap task done. See [performance.md](performance.md).
 
 ## Limits
 
-- One flat task table. There is no kanban board, grouping, relations, or
-  status/phase filter. Use search and column sort to narrow the list. Search
-  uses weighted BM25 for normal and CJK trigram queries; 1–2 character CJK
-  terms use the fallback scan. See [search.md](search.md).
+- One flat task table. There is no kanban board, grouping, or status/phase
+  filter; the example does not use relations or soft delete. Use search and column sort to
+  narrow the list. Search uses weighted BM25 for normal and CJK trigram
+  queries; 1–2 character CJK terms use the fallback scan. See
+  [search.md](search.md).
 - Status and priority are ordinary editable values. The schema does not enforce
   the status list or the 1-to-3 priority range.
 - It is a local, single-user example with the same limits as railui 1.0. See

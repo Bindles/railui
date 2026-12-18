@@ -89,12 +89,12 @@ IME/screen-reader behavior remain unverified, and the new UI timing harness
 gives only capture-return upper bounds on one host (scroll frame pacing and
 the 30 ms save target remain unproven).
 
-## Post-1.0 progress — 2026-12-17
+## Post-1.0 progress — 2026-12-17, updated 2026-12-18
 
-Sixteen of the 27 candidates are done as of 2026-12-17, and two more (watcher
+Nineteen of the 27 candidates are done as of 2026-12-18, and two more (watcher
 hardening and reload latency checks) are partially done and stay planned for
-their remaining unverified scope. The tasklist seed now has 36 tasks: 25 done
-(9 shipped milestones + 16 candidates) and 11 still planned.
+their remaining unverified scope. The tasklist seed now has 36 tasks: 28 done
+(9 shipped milestones + 19 candidates) and 8 still planned.
 
 - **Verification:** X11 session test pass (isolated Sway + Xwayland smoke and
   Studio X11 captures; native Xorg desktop still unverified), accessibility
@@ -155,15 +155,50 @@ their remaining unverified scope. The tasklist seed now has 36 tasks: 25 done
   with explicit column sorts taking priority, a generated FTS5 trigram index
   for 3+ character CJK substring search, and a bound-parameter substring scan
   fallback for 1–2 character terms and pre-trigram databases. See
-  [search.md](search.md).
+  [search.md](search.md). Relations, foreign keys, and joined display fields:
+  integer fields accept `references` and optional `display_field`
+  (`:references=<Resource>`, `:display=<field>`); generated migrations add
+  SQLite `REFERENCES` constraints and `railui_ix_<table>_<field>` indexes;
+  insert/update validate targets (`MissingReference`), delete blocks
+  referenced rows (`ReferenceInUse`), and list/get records include joined
+  `railui_display_<field>` values rendered in table cells. `--alter` adds
+  optional relation fields and preserves or changes display metadata. See
+  [relations.md](relations.md). Soft delete, trash, and audit timestamps:
+  opt-in `soft_delete: true` (CLI `--soft-delete`) adds nullable `deleted_at`
+  and `restored_at` columns and partial unique indexes; active list/get/search
+  reads hide trashed rows; `list_trashed`, `get_any`, `restore`, and `purge`
+  support trash; update rejects trashed rows with `RecordInTrash`; restore
+  checks active unique conflicts; references to trashed targets fail with
+  `MissingReference`; runtime adds a Trash toggle, trashed-form banner and
+  Restore button, blocked Save, and permanent purge confirmation. `--alter`
+  enables soft delete and preserves it when omitted; the generator does not
+  disable it. See [soft-delete.md](soft-delete.md).
 - **Builder UX:** automatic recovery snapshots under `.railui/recovery/` and a
-  close-window Save & Close / Discard & Close / Cancel prompt.
+  close-window Save & Close / Discard & Close / Cancel prompt. Studio screen
+  management and schema editing: **New** creates missing default list/new/edit
+  screens through codegen; **Rename** edits the title; **Delete** confirms,
+  refuses dirty screens, external changes, and the last screen, removes the
+  file and recovery snapshot, and opens the next screen. A **Schema** panel
+  adds a resource (name, optional table, first field, type), adds a field
+  (name, optional default, type, Required/Unique/Searchable/In list flags)
+  through `generate_resource`/`alter_resource`, and renames a resource table
+  through `rename_resource_table`: screen ids/files move to the new table name,
+  a migration drops old generated indexes/triggers/FTS objects, runs
+  `ALTER TABLE`, and recreates them while keeping rows, and Studio switches to
+  the new screen id when needed. Schema writes require a clean screen and
+  unchanged `schema.json`, reload state after partial write failures, and
+  never run migrations; run `railui migrate` and restart the app. Limits: no
+  resource or field delete, no field type/required/default/relation/soft-delete
+  edits, no search-weight editing, no extra screen ids or independent screen
+  file renames. The dialogs were captured and reviewed in
+  [visual-review.md](visual-review.md) on 2026-12-18; native runtime
+  soft-delete/trash chrome was not captured. See [studio.md](studio.md).
 - **Distribution:** `railui new --vendor` self-contained template (vendored
   project `cargo check --offline` passed), portable runtime project-folder
   resolution (release `shop` ran from a copied `bin/` layout), and macOS/Windows
   review (`docs/platform-support.md`).
 
-Verification: `cargo test --workspace` 129 passed, 0 failed;
+Verification: `cargo test --workspace` 170 passed, 0 failed;
 `cargo check --workspace --all-targets` exit 0; `cargo fmt --all --check` exit
 0. See [release.md](release.md), [performance.md](performance.md), and
 [visual-review.md](visual-review.md).
@@ -174,8 +209,8 @@ These are candidates, not commitments. Priority is for reliability and honest
 coverage before new surface area.
 
 The shipped scope and these candidates are also seeded into a runnable native
-tasklist UI at `examples/roadmap`: 36 tasks (9 shipped milestones, 16 completed
-candidates, 2 partially done planned candidates, and 9 other planned
+tasklist UI at `examples/roadmap`: 36 tasks (9 shipped milestones, 19 completed
+candidates, 2 partially done planned candidates, and 6 other planned
 candidates). See [tasklist.md](tasklist.md).
 
 ### 1. Verification and desktop coverage
@@ -256,7 +291,19 @@ Candidates, in order:
 
 ### 4. Data and modeling
 
-- Relations/foreign keys and joined display fields.
+- Relations/foreign keys and joined display fields — **done 2026-12-18**:
+  integer fields accept `references` and optional `display_field` (CLI
+  `:references=<Resource>`, `:display=<field>`; default display is the target's
+  first `text`/`long_text` field). Generated migrations emit SQLite
+  `REFERENCES` constraints and relation indexes. Insert/update validate targets
+  (`MissingReference`), delete blocks referenced rows (`ReferenceInUse`), and
+  reads include joined `railui_display_<field>` values shown in list tables;
+  forms still edit the numeric id. `--alter` adds optional relation fields,
+  preserves omitted relation metadata (a display-only change may omit
+  `:references=`), refuses changing `references`, and treats display changes
+  as schema-only. Single-valued many-to-one only; no
+  cascades, picker, relation filter, or relation search index; large-table join
+  and delete cost is not benchmarked. See [relations.md](relations.md).
 - Field edits on existing resources — **done 2026-12-17** for generated
   additive migrations via `railui generate resource ... --alter`: new fields
   (required fields need a default; new unique fields cannot use a non-null
@@ -283,12 +330,27 @@ Candidates, in order:
   databases created before the trigram table existed. Legacy DBs keep working
   without a forced migration. Fuzzy matching, stemming, synonyms, and
   per-query weights remain out of scope. See [search.md](search.md).
-- Optional soft delete/trash and audit timestamps beyond `created_at` /
-  `updated_at`.
+- Soft delete/trash and audit timestamps beyond `created_at` / `updated_at` —
+  **done 2026-12-18**: opt-in `soft_delete: true` and CLI `--soft-delete` add
+  nullable `deleted_at`/`restored_at` columns and partial unique indexes;
+  repository active reads hide trash while `list_trashed`/`get_any`/
+  `restore`/`purge` manage it; runtime adds a Trash toggle, trashed edit banner,
+  Restore, blocked Save on trashed rows, and two-step permanent purge. No audit
+  log, retention policy, bulk empty-trash action, live visual check, or
+  large-table benchmark. See [soft-delete.md](soft-delete.md).
 
 ### 5. Builder and runtime UX
 
-- Studio screen creation/rename/delete and schema/resource editing.
+- Studio screen creation/rename/delete and schema/resource editing — **done
+  2026-12-18**: create missing default screens through codegen, rename screen
+  titles (ids/files remain `<table>.<kind>`), delete screens with dirty/external/
+  last-screen guards, create resources with a first field, and add fields with
+  default and Required/Unique/Searchable/In list flags through `alter_resource`.
+  Schema edits require a clean screen and unchanged `schema.json`, write
+  migrations/models without applying them, and stay additive (no resource or
+  field delete/rename, storage changes, relation/soft-delete UI, or extra screen
+  ids). Dialogs have state tests and captured screenshots reviewed on
+  2026-12-18. See [studio.md](studio.md) and [visual-review.md](visual-review.md).
 - Multi-select, marquee, groups, alignment guides, z-order commands, and
   palette drag-to-canvas.
 - More node kinds: select/dropdown, date/time picker, checkbox group, image/file

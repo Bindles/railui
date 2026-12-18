@@ -1,8 +1,8 @@
-use railui_core::{Resource, Schema};
+use railui_core::{Resource, Schema, relation_display_key};
 
 use crate::error::DataError;
 
-pub const SYSTEM_FIELDS: [&str; 3] = ["id", "created_at", "updated_at"];
+pub use railui_core::SYSTEM_FIELDS;
 
 pub fn is_internal_name(name: &str) -> bool {
     name.starts_with("sqlite_") || name.starts_with("railui_")
@@ -58,24 +58,49 @@ pub fn validate_schema(schema: &Schema) -> Result<(), DataError> {
 }
 
 pub fn all_column_names(resource: &Resource) -> Vec<String> {
-    let mut names = Vec::with_capacity(resource.fields.len() + 3);
+    let mut names = Vec::with_capacity(resource.fields.len() + 5);
     names.push("id".to_string());
     names.extend(resource.fields.iter().map(|f| f.name.clone()));
     names.push("created_at".to_string());
     names.push("updated_at".to_string());
+    if resource.soft_delete {
+        names.push("deleted_at".to_string());
+        names.push("restored_at".to_string());
+    }
     names
 }
 
-pub fn select_columns_sql(resource: &Resource) -> Result<String, DataError> {
+pub fn select_columns_sql(schema: &Schema, resource: &Resource) -> Result<String, DataError> {
     let table = quote_ident(&resource.table)?;
-    let mut cols = Vec::with_capacity(resource.fields.len() + 3);
+    let mut cols = Vec::with_capacity(resource.fields.len() * 2 + 4);
     cols.push(format!("{table}.\"id\""));
     for field in &resource.fields {
         let column = quote_ident(&field.name)?;
         cols.push(format!("{table}.{column}"));
     }
+    for field in &resource.fields {
+        if field.references.is_none() {
+            continue;
+        }
+        validate_field_ident(&field.name)?;
+        let (target, display) = schema.relation_target(field).ok_or_else(|| {
+            DataError::UnsafeIdentifier(format!("invalid relation `{}`", field.name))
+        })?;
+        let target_table = quote_ident(&target.table)?;
+        let display_col = quote_ident(&display.name)?;
+        let field_col = quote_ident(&field.name)?;
+        let ref_alias = format!("\"railui_ref_{}\"", field.name);
+        let display_alias = relation_display_key(&field.name);
+        cols.push(format!(
+            "(SELECT {ref_alias}.{display_col} FROM {target_table} AS {ref_alias} WHERE {ref_alias}.\"id\" = {table}.{field_col}) AS \"{display_alias}\""
+        ));
+    }
     cols.push(format!("{table}.\"created_at\""));
     cols.push(format!("{table}.\"updated_at\""));
+    if resource.soft_delete {
+        cols.push(format!("{table}.\"deleted_at\""));
+        cols.push(format!("{table}.\"restored_at\""));
+    }
     Ok(cols.join(", "))
 }
 
