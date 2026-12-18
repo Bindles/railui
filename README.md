@@ -91,6 +91,9 @@ on GitHub Pages at <https://bindles.github.io/railui.html>. The source is in
   [docs/visual-review.md](docs/visual-review.md).
 - [docs/website.md](docs/website.md) — site URLs, published site ID, demo
   coverage, and redeploy notes.
+- [`scripts/sync_github_pages.py`](scripts/sync_github_pages.py) — mirrors
+  `website/` into the GitHub Pages checkout, rewrites links and canonical/OG
+  URLs, and updates the root project page and portfolio card.
 
 ## What you get
 

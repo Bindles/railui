@@ -24,24 +24,47 @@ Pages on the published site:
 | Field notes blog | <https://railui-z11tqg.freebuff.site/blog> | <https://bindles.github.io/railui/blog.html> |
 | Launch note (GitHub Pages only) | — | <https://bindles.github.io/railui-1-0.html> |
 
+## Canonical URLs and the GitHub Pages mirror
+
+The source pages declare `canonical`, `og:url`, and `og:image` on the Freebuff
+production URLs. GitHub Pages is a mirror under `/railui/` plus root
+`railui.html`; the launch note stays at `/railui-1-0.html`.
+
+Sync the mirror from the railui repo root:
+
+```sh
+python3 scripts/sync_github_pages.py /path/to/bindles.github.io
+```
+
+The script copies `railui.css`, screenshots, and the demo, how-and-why, and
+blog pages into `<site>/railui/`; rewrites internal links and canonical/OG URLs
+to the GitHub Pages paths; writes root `railui.html`; copies root screenshots;
+and updates the portfolio card, site README file list, and (when the old
+markers exist) the post-1.0 launch-note update. Run it after every `website/`
+edit, then review, commit, and push the site repository.
+
 ## Live demo
 
 `website/demo.html` is a browser simulation of the native runtime and Studio,
 built with plain HTML, CSS, and JavaScript. It writes no files and keeps all
 state in memory. It covers:
 
-- Runtime: Posts list, paging, weighted search (title ×4, body ×1) with CJK
-  substring matching, column sorting, categories relation joins and
-  `ReferenceInUse` delete refusal, new/edit forms with validation, async
+- Runtime: Posts list, paging, weighted search (title ×4, body ×1) that mirrors
+  native parsing (unquoted words AND-joined, Latin token prefixes, CJK
+  substrings, fully quoted phrases), column sorting, categories relation joins
+  and `ReferenceInUse` delete refusal, new/edit forms with validation, async
   Duplicate action with stale-result guard, soft delete to Trash, Restore,
   two-click permanent purge, and a simulated screen reload notice.
 - Studio: 24-column × 32 px grid drag and resize, selection handles, layers,
-  inspector property edits, component palette, screens switching,
-  save/discard/reload, undo/redo, Delete/Backspace, and dialogs for New screen,
-  Rename screen, Delete screen, New resource, Add field (with required/unique
-  default rules), and Rename table (moves screen ids/files in the simulation).
+  inspector property edits (one undo step per typing session), component
+  palette, screens switching, save/discard/reload, undo/redo,
+  Delete/Backspace, and dialogs for New screen, Rename screen, Delete screen,
+  New resource, Add field (with required/unique default rules), and Rename
+  table (moves screen ids/files in the simulation).
 
-The demo is a simulation, not the native binary. Native screenshots are in
+The demo footer links use `target="_top"`, so navigation from the project
+page's embedded iframe opens the normal top-level page. The demo is a
+simulation, not the native binary. Native screenshots are in
 [`docs/screenshots/`](screenshots/) and reviewed in
 [`docs/visual-review.md`](visual-review.md).
 
@@ -61,5 +84,7 @@ are resolved from the manifest directory:
 }
 ```
 
-Deploy to `preview` first, test the URLs, then deploy `production` and call
-`set_published` for `production`. Use a new request ID for each change.
+Deploy to `preview` first and test the URLs. Then deploy `production` and
+confirm `published` is true (`set_published` is needed for a first publish).
+Use a new request ID for each change. The step-by-step copy commands are in
+[`website/README.md`](../website/README.md).
